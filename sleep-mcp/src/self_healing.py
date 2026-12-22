@@ -122,8 +122,15 @@ _RE_FILE_REF = re.compile(
 )
 _RE_BACKTICK_CALL = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{2,})\(\)`")
 _RE_QUALIFIED_CALL = re.compile(r"`([A-Z][A-Za-z0-9_]+)\.([a-z_][A-Za-z0-9_]{2,})\(\)`")
-_RE_EXPLICIT_FUNC = re.compile(r"\b(?:fungsi|function|method|def)\s+`?([a-z_][a-z0-9_]{3,})(?:\(\))?`?")
-_RE_EXPLICIT_CLASS = re.compile(r"\b(?:kelas|class)\s+`?([A-Z][A-Za-z0-9_]{2,})`?")
+# Hanya tangkap simbol kode yang tidak ambigu (hindari kata prosa seperti "fungsi tersebut" / "function must")
+_RE_EXPLICIT_DEF = re.compile(r"\bdef\s+`?([a-z_][a-z0-9_]{2,})(?:\(\))?`?")
+_RE_EXPLICIT_FUNC = re.compile(
+    r"\b(?:fungsi|function|method)\s+"
+    r"(?:`([a-z_][a-z0-9_]{2,})(?:\(\))?`|([a-z_][a-z0-9_]{2,})\(\)|([a-z_][a-z0-9]*_[a-z0-9_]{2,})\b)"
+)
+_RE_EXPLICIT_CLASS = re.compile(
+    r"\b(?:kelas|class)\s+(?:`([A-Z][A-Za-z0-9_]{2,})`|([A-Z][a-z0-9]+[A-Z][A-Za-z0-9_]*)\b)"
+)
 _RE_BARE_SNAKE_CALL = re.compile(r"(?<![.\w])([a-z_][a-z0-9]*_[a-z0-9_]{2,})\(\)")
 
 _RE_NON_PY_SYMBOLS: tuple[re.Pattern[str], ...] = (
@@ -185,8 +192,10 @@ def _coba_baca_sidecar_ast(workspace: Path, refresh: bool = True) -> CodeSnapsho
     if not sidecar_db.is_file():
         return None
 
-    # Refresh inkremental cepat (~30-140ms) bila modul Context Shield tersedia di repo
+    # Refresh inkremental cepat (~30-140ms) bila modul Context Shield tersedia di repo.
+    # Bila refresh=True namun gagal/tidak tersedia, kembalikan None agar jatuh aman ke STDLIB_AST terbaru (tidak baca cache basi).
     if refresh:
+        refreshed = False
         try:
             repo_root = Path(__file__).resolve().parents[2]
             if (repo_root / "addons" / "context_shield").is_dir():
@@ -196,8 +205,11 @@ def _coba_baca_sidecar_ast(workspace: Path, refresh: bool = True) -> CodeSnapsho
                 from addons.context_shield.indexer import build_index
 
                 build_index(workspace, db_path=str(sidecar_db), mine_git=False)
+                refreshed = True
         except Exception as exc:
             logger.debug("Refresh inkremental Context Shield dilewati: %s", exc)
+        if not refreshed:
+            return None
 
     try:
         uri = f"{sidecar_db.resolve().as_uri()}?mode=ro"
@@ -313,10 +325,18 @@ def ekstrak_referensi_kode(teks: str) -> tuple[list[str], list[str]]:
 
     file_refs: list[str] = []
     for m in _RE_FILE_REF.finditer(raw):
-        cand = m.group(1).replace("\\", "/").lstrip("./").strip()
-        if not cand or "://" in cand or cand.startswith(".."):
+        cand_raw = m.group(1).replace("\\", "/").strip()
+        if not cand_raw or "://" in cand_raw or cand_raw.startswith("/") or ".." in cand_raw.split("/"):
             continue
-        base_low = Path(cand).name.lower()
+        cand = cand_raw
+        while cand.startswith("./"):
+            cand = cand[2:]
+        if not cand or cand.startswith(".") or ".." in cand:
+            continue
+        p_cand = Path(cand)
+        if p_cand.suffix.lower() not in CODE_EXTS or not re.search(r"[A-Za-z0-9]", p_cand.stem):
+            continue
+        base_low = p_cand.name.lower()
         if base_low in _PLACEHOLDER_FILES:
             continue
         if "/" not in cand and base_low in _GENERIC_BARE_FILES:
@@ -342,10 +362,12 @@ def ekstrak_referensi_kode(teks: str) -> tuple[list[str], list[str]]:
         _add_sym(f"{m.group(1)}.{m.group(2)}")
     for m in _RE_BACKTICK_CALL.finditer(raw):
         _add_sym(m.group(1))
+    for m in _RE_EXPLICIT_DEF.finditer(raw):
+        _add_sym(m.group(1))
     for m in _RE_EXPLICIT_FUNC.finditer(raw):
-        _add_sym(m.group(1))
+        _add_sym(m.group(1) or m.group(2) or m.group(3) or "")
     for m in _RE_EXPLICIT_CLASS.finditer(raw):
-        _add_sym(m.group(1))
+        _add_sym(m.group(1) or m.group(2) or "")
     for m in _RE_BARE_SNAKE_CALL.finditer(raw):
         _add_sym(m.group(1))
 

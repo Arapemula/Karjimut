@@ -23,6 +23,7 @@ from .config import (
 from .consolidator import ekspor_memori_tim, terapkan_ktp_baru
 from .db import normalisasi_kode_proyek, transaksi
 from .fts_search import normalisasi_tag
+from .self_healing import _bersihkan_catatan_ast
 from .tokenizer_utils import batasi_kalimat
 
 logger = setup_logging("sleep_mcp.services")
@@ -132,6 +133,13 @@ def simpan_ktp_manual(conn: sqlite3.Connection, kode_proyek: str, teks: str, max
     kode = normalisasi_kode_proyek(kode_proyek)
     with transaksi(conn):
         info = terapkan_ktp_baru(conn, kode, teks, max_tokens)
+        try:
+            conn.execute(
+                "UPDATE audit_drift_memori SET ktp_drift_ringkas = '', jumlah_ktp_drift = 0 WHERE kode_proyek = ?",
+                (kode,),
+            )
+        except sqlite3.Error:
+            pass
     ekspor_memori_tim(conn, kode)
     return info
 
@@ -192,15 +200,21 @@ def perbarui_solusi(
     except Exception as exc:
         logger.debug("Precompute embedding perbarui_solusi dilewati: %s", exc)
     with transaksi(conn):
-        cur = conn.execute(
+        row_old = conn.execute(
+            "SELECT COALESCE(catatan_evaluasi, '') AS catatan_evaluasi FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
+            (sid, kode),
+        ).fetchone()
+        if row_old is None:
+            raise LookupError(f"Solusi #{solusi_id} tidak ditemukan pada proyek '{kode}'.")
+        cat_bersih = _bersihkan_catatan_ast(str(row_old["catatan_evaluasi"] or ""))
+        conn.execute(
             """
-            UPDATE laci_arsip SET tag_masalah = ?, solusi_paten = ?, waktu_dibuat = CURRENT_TIMESTAMP
+            UPDATE laci_arsip
+            SET tag_masalah = ?, solusi_paten = ?, catatan_evaluasi = NULLIF(?, ''), waktu_dibuat = CURRENT_TIMESTAMP
             WHERE id = ? AND kode_proyek = ?
             """,
-            (tag_str, solusi, sid, kode),
+            (tag_str, solusi, cat_bersih, sid, kode),
         )
-        if cur.rowcount == 0:
-            raise LookupError(f"Solusi #{solusi_id} tidak ditemukan pada proyek '{kode}'.")
         if pre_vec is not None:
             try:
                 simpan_vektor_solusi(conn, sid, tag_str, solusi, precomputed_vec=pre_vec, backend=aktif_backend)
@@ -381,6 +395,14 @@ def gabung_atau_ganti_nama_proyek(conn: sqlite3.Connection, sumber: str, target:
         conn.execute("UPDATE alias_proyek SET kode_proyek = ? WHERE kode_proyek = ?", (dst, src))
         conn.execute("DELETE FROM alias_proyek WHERE alias = ?", (dst,))
         conn.execute("INSERT OR REPLACE INTO alias_proyek (alias, kode_proyek) VALUES (?, ?)", (src, dst))
+        try:
+            drift_dst = conn.execute("SELECT 1 FROM audit_drift_memori WHERE kode_proyek = ?", (dst,)).fetchone()
+            if drift_dst is not None:
+                conn.execute("DELETE FROM audit_drift_memori WHERE kode_proyek = ?", (src,))
+            else:
+                conn.execute("UPDATE audit_drift_memori SET kode_proyek = ? WHERE kode_proyek = ?", (dst, src))
+        except sqlite3.Error:
+            pass
     return {
         "sumber": src,
         "target": dst,
@@ -406,6 +428,10 @@ def hapus_proyek(conn: sqlite3.Connection, kode_proyek: str) -> dict[str, int]:
             cur = conn.execute(_SQL_DELETE_BY_PROYEK[tabel], (kode,))
             terhapus[tabel] = cur.rowcount or 0
         conn.execute("DELETE FROM alias_proyek WHERE alias = ? OR kode_proyek = ?", (kode, kode))
+        try:
+            conn.execute("DELETE FROM audit_drift_memori WHERE kode_proyek = ?", (kode,))
+        except sqlite3.Error:
+            pass
     if solusi_ids:
         from .embedding import hapus_vektor_solusi
         for sid in solusi_ids:

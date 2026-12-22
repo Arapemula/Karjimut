@@ -293,6 +293,114 @@ def checkout(amount: int) -> bool:
         ev_win = evaluasi_drift_teks(r"Log tersimpan di C:\Users\Dev\temp_script.py", snap)
         self.assertEqual(ev_win["missing_files"], [])
 
+    # 5. Regresi Bug Hunt: prosa ID/EN, path traversal, tipe opsi JSON, orphan audit_drift, & double penalty
+    def test_bug_hunt_regressions_prose_traversal_types_and_lifecycle(self) -> None:
+        from src.mcp_server import nilai_solusi
+        from src.services import gabung_atau_ganti_nama_proyek, hapus_proyek, perbarui_solusi, simpan_ktp_manual
+
+        snap = kumpulkan_peta_kode_workspace(self.ws, refresh_sidecar=False)
+        assert snap is not None
+
+        # 1. Prosa alami ID/EN + path "../" & "./.py" TIDAK boleh memicu false positive!
+        prosa = (
+            "Pada `payment_service.py`, fungsi tersebut dan fungsi utama wajib cepat; "
+            "function must handle retry, method yang dipakai aman; hindari ../../luar/foo.py dan ./.py."
+        )
+        ev_prosa = evaluasi_drift_teks(prosa, snap)
+        self.assertEqual(ev_prosa["missing_files"], [])
+        self.assertEqual(ev_prosa["missing_symbols"], [])
+
+        # 2. Tipe opsi JSON non-standar (int lines, int branch, string "false", huge ttl_days) & path traversal
+        from addons.context_shield.observer import store_raw_observation
+
+        obs = store_raw_observation(self.ws, "pytest", exit_code=0, raw_output="l1\nl2\nl3")
+        got_int = inspeksi_konteks(
+            mode="get", path_workspace=str(self.ws), target=obs["obs_id"], opsi_json='{"lines": 2}'
+        )
+        self.assertIn("L0002: l2", got_int)
+
+        pre_str_bool = inspeksi_konteks(
+            mode="preflight",
+            path_workspace=str(self.ws),
+            target="pkg/payment_service.py",
+            opsi_json='{"include_ktp": "false", "verbose": "false"}',
+        )
+        self.assertIn("[STATIC_PREFIX]", pre_str_bool)
+        self.assertNotIn("KTP_CORE", pre_str_bool)
+
+        de_trav = inspeksi_konteks(
+            mode="dead_end",
+            path_workspace=str(self.ws),
+            target="add",
+            opsi_json=json.dumps(
+                {"file": "../../etc/passwd", "error": "E", "approach": "A", "reason": "R"}
+            ),
+        )
+        self.assertIn("Karjimut Shield Error", de_trav)
+
+        de_huge_ttl = inspeksi_konteks(
+            mode="dead_end",
+            path_workspace=str(self.ws),
+            target="add",
+            opsi_json=json.dumps(
+                {"error": "HugeTTL", "approach": "Try", "reason": "Fail", "ttl_days": 999999999}
+            ),
+        )
+        self.assertIn("[Dead-End #", de_huge_ttl)
+
+        de_int_br = inspeksi_konteks(
+            mode="dead_end", path_workspace=str(self.ws), target="list", opsi_json='{"branch": 123}'
+        )
+        self.assertNotIn("Traceback", de_int_br)
+
+        # 3. nilai_solusi(berhasil=False, catatan=...) tidak boleh menghapus [AST_DRIFT] -> mencegah penalti ganda!
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                kode = resolve_proyek(conn, "fintech-app", str(self.ws))
+                conn.execute(
+                    "INSERT INTO ktp_proyek (kode_proyek, ringkasan_inti, jumlah_token, versi_ktp) VALUES (?, 'Aturan: jaga `hilang_x.py`.', 10, 1)",
+                    (kode,),
+                )
+                conn.execute(
+                    "INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, confidence) VALUES (10, ?, '#x', 'Cek `hilang_x.py`.', 0.80)",
+                    (kode,),
+                )
+            audit_drift_memori(conn, kode, str(self.ws))
+            c_after_1 = float(conn.execute("SELECT confidence FROM laci_arsip WHERE id = 10").fetchone()["confidence"])
+            self.assertAlmostEqual(c_after_1, 0.52, places=2)
+
+        nilai_solusi("fintech-app", 10, berhasil=False, catatan="Gagal di prod", path_workspace=str(self.ws))
+        with koneksi(self.db_path) as conn:
+            c_after_fb = float(conn.execute("SELECT confidence FROM laci_arsip WHERE id = 10").fetchone()["confidence"])
+            audit_drift_memori(conn, "fintech-app", str(self.ws))
+            c_after_2 = float(conn.execute("SELECT confidence FROM laci_arsip WHERE id = 10").fetchone()["confidence"])
+            self.assertAlmostEqual(c_after_2, c_after_fb, places=2)
+
+            # 4. simpan_ktp_manual & perbarui_solusi membersihkan penanda drift lama; rename & hapus membersihkan audit_drift_memori
+            simpan_ktp_manual(conn, "fintech-app", "Proyek fintech-app: KTP bersih baru. Stack: Python.")
+            dr_clean = conn.execute(
+                "SELECT ktp_drift_ringkas FROM audit_drift_memori WHERE kode_proyek = 'fintech-app'"
+            ).fetchone()
+            self.assertEqual(dr_clean["ktp_drift_ringkas"], "")
+
+            perbarui_solusi(conn, "fintech-app", 10, "#x", "Cek `payment_service.py` terbaru.")
+            cat_ed = conn.execute("SELECT catatan_evaluasi FROM laci_arsip WHERE id = 10").fetchone()["catatan_evaluasi"]
+            self.assertNotIn("[AST_DRIFT]", cat_ed or "")
+            self.assertIn("Gagal di prod", cat_ed or "")
+
+            gabung_atau_ganti_nama_proyek(conn, "fintech-app", "fintech-v2")
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM audit_drift_memori WHERE kode_proyek = 'fintech-app'").fetchone()
+            )
+            self.assertIsNotNone(
+                conn.execute("SELECT 1 FROM audit_drift_memori WHERE kode_proyek = 'fintech-v2'").fetchone()
+            )
+
+            hapus_proyek(conn, "fintech-v2")
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM audit_drift_memori WHERE kode_proyek = 'fintech-v2'").fetchone()
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

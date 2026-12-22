@@ -428,7 +428,8 @@ def nilai_solusi(
         with transaksi(conn):
             kode = resolve_proyek(conn, kode_proyek, path_workspace)
             row = conn.execute(
-                "SELECT id, tag_masalah, solusi_paten, confidence, hit_count, miss_count "
+                "SELECT id, tag_masalah, solusi_paten, confidence, hit_count, miss_count, "
+                "COALESCE(catatan_evaluasi, '') AS catatan_evaluasi "
                 "FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
                 (int(id_solusi), kode),
             ).fetchone()
@@ -438,6 +439,7 @@ def nilai_solusi(
             conf_lama = float(row["confidence"] if row["confidence"] is not None else 0.7)
             hit_lama = int(row["hit_count"] or 0)
             miss_lama = int(row["miss_count"] or 0)
+            catatan_lama = str(row["catatan_evaluasi"] or "")
 
             if berhasil:
                 conf_baru = min(1.0, round(conf_lama + 0.10, 2))
@@ -449,6 +451,13 @@ def nilai_solusi(
                 hit_baru = hit_lama
                 miss_baru = miss_lama + 1
                 status_teks = "GAGAL (Confidence diturunkan 📉)"
+
+            # Pertahankan penanda [AST_DRIFT] saat feedback GAGAL agar Sleep Cycle tidak menimpakan penalti dua kali
+            catatan_simpan = catatan_bersih
+            if catatan_bersih and (not berhasil) and "[AST_DRIFT]" in catatan_lama and "[AST_DRIFT]" not in catatan_bersih:
+                drift_idx = catatan_lama.find("[AST_DRIFT]")
+                drift_tail = catatan_lama[drift_idx:].strip()
+                catatan_simpan = f"{catatan_bersih} | {drift_tail}"[:400]
 
             is_stale_baru = 1 if conf_baru < 0.35 else 0
 
@@ -463,7 +472,7 @@ def nilai_solusi(
                     catatan_evaluasi = COALESCE(NULLIF(?, ''), catatan_evaluasi)
                 WHERE id = ?
                 """,
-                (conf_baru, hit_baru, miss_baru, is_stale_baru, catatan_bersih, int(id_solusi)),
+                (conf_baru, hit_baru, miss_baru, is_stale_baru, catatan_simpan, int(id_solusi)),
             )
 
             conn.execute(
@@ -529,6 +538,45 @@ def _muat_context_shield() -> dict[str, Any] | None:
         }
     except Exception:
         return None
+
+
+def _opsi_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    raw = str(val).strip().lower()
+    if raw in {"1", "true", "yes", "y", "on"}:
+        return True
+    if raw in {"0", "false", "no", "n", "off", ""}:
+        return False
+    return default
+
+
+def _normalisasi_rel_aman(ws_resolved: Path, raw_file: str, sidecar_db: Path, resolver: Any) -> str:
+    """Meresolusi path target dengan jaminan tidak keluar dari `ws_resolved` (anti path traversal)."""
+    s = str(raw_file or "").replace("\x00", "").strip()
+    if not s:
+        return ""
+    try:
+        return str(resolver(ws_resolved, s, sidecar_db))
+    except ValueError:
+        raise
+    except FileNotFoundError:
+        p = Path(s)
+        if p.is_absolute():
+            try:
+                return p.resolve().relative_to(ws_resolved).as_posix()
+            except ValueError as exc:
+                raise ValueError(f"File '{s}' berada di luar workspace.") from exc
+        norm = s.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm.startswith("/") or ".." in norm.split("/"):
+            raise ValueError(f"Path '{s}' tidak diizinkan keluar dari workspace.")
+        return norm
 
 
 @mcp.tool(
@@ -611,35 +659,38 @@ def inspeksi_konteks(
         )
 
     # Sidecar DB selalu dikurung di dalam <path_workspace>/.karjimut/workspace_index.db (anti path traversal)
+    ws_resolved = ws.resolve()
     try:
         if aksi == "preflight":
             if not (target or "").strip():
                 return "[Karjimut Shield] Parameter `target` (path/nama file) wajib diisi untuk mode='preflight'."
             res = shield["generate_preflight"](
-                ws.resolve(),
+                ws_resolved,
                 target.strip(),
                 karjimut_db_path=settings.db_path,
                 kode_proyek=kode_input,
-                include_ktp=bool(opsi.get("include_ktp", False)),
-                verbose=bool(opsi.get("verbose", False)),
+                include_ktp=_opsi_bool(opsi.get("include_ktp"), False),
+                verbose=_opsi_bool(opsi.get("verbose"), False),
             )
             return str(res["card_text"])
 
         if aksi == "get":
             if not (target or "").strip():
                 return "[Karjimut Shield] Parameter `target` (obs_id) wajib diisi untuk mode='get'."
-            s_ln, e_ln = shield["parse_line_range"](opsi.get("lines"))
+            lines_opt = str(opsi["lines"]) if opsi.get("lines") is not None else None
+            grep_opt = str(opsi["grep"]) if opsi.get("grep") is not None else None
+            s_ln, e_ln = shield["parse_line_range"](lines_opt)
             res = shield["retrieve_observation"](
                 target.strip(),
-                ws.resolve(),
+                ws_resolved,
                 start_line=s_ln,
                 end_line=e_ln,
-                grep=opsi.get("grep"),
+                grep=grep_opt,
                 max_lines=max(1, min(200, int(opsi.get("max_lines", 80)))),
             )
             return str(res["content"])
 
-        sidecar_db = shield["get_sidecar_db_path"](ws.resolve())
+        sidecar_db = shield["get_sidecar_db_path"](ws_resolved)
         if aksi == "stats":
             with shield["sidecar_conn"](sidecar_db) as sconn:
                 st = shield["get_stats"](sconn)
@@ -656,18 +707,18 @@ def inspeksi_konteks(
         # aksi == "dead_end"
         sub = (target or "list").strip().lower()
         if sub == "list":
-            rel_filter = opsi.get("file")
-            if rel_filter:
-                try:
-                    rel_filter = shield["resolve_target_rel_path"](ws.resolve(), str(rel_filter), sidecar_db)
-                except (FileNotFoundError, ValueError):
-                    rel_filter = str(rel_filter).replace("\\", "/").lstrip("./")
+            rel_filter = (
+                _normalisasi_rel_aman(ws_resolved, str(opsi["file"]), sidecar_db, shield["resolve_target_rel_path"])
+                if opsi.get("file") is not None and str(opsi.get("file")).strip()
+                else None
+            )
+            br_filter = str(opsi["branch"]) if opsi.get("branch") is not None else None
             with shield["sidecar_conn"](sidecar_db) as sconn:
                 items = shield["list_dead_ends"](
                     sconn,
                     target_path=rel_filter,
-                    git_branch=opsi.get("branch"),
-                    include_all=bool(opsi.get("all", False)),
+                    git_branch=br_filter,
+                    include_all=_opsi_bool(opsi.get("all"), False),
                 )
             if not items:
                 return "[Dead-End] Kosong."
@@ -683,13 +734,12 @@ def inspeksi_konteks(
             reason = str(opsi.get("reason") or "").strip()
             if not err_sig or not approach or not reason:
                 return "[Dead-End] opsi_json wajib memuat 'error', 'approach', dan 'reason'."
-            rel = ""
-            if opsi.get("file"):
-                try:
-                    rel = shield["resolve_target_rel_path"](ws.resolve(), str(opsi["file"]), sidecar_db)
-                except (FileNotFoundError, ValueError):
-                    rel = str(opsi["file"]).replace("\\", "/").lstrip("./")
-            git_ctx = shield["get_git_context"](ws.resolve())
+            rel = (
+                _normalisasi_rel_aman(ws_resolved, str(opsi["file"]), sidecar_db, shield["resolve_target_rel_path"])
+                if opsi.get("file") is not None and str(opsi.get("file")).strip()
+                else ""
+            )
+            git_ctx = shield["get_git_context"](ws_resolved)
             deps: list[str] = []
             if rel and sidecar_db.is_file():
                 with shield["sidecar_conn"](sidecar_db) as sconn:
@@ -700,7 +750,8 @@ def inspeksi_konteks(
                             (rel,),
                         ).fetchall()
                     ]
-            fp = shield["compute_env_fingerprint"](ws.resolve(), rel, imported_files=deps, git_ctx=git_ctx)
+            fp = shield["compute_env_fingerprint"](ws_resolved, rel, imported_files=deps, git_ctx=git_ctx)
+            ttl_val = max(0, min(365, int(opsi.get("ttl_days", 7))))
             with shield["sidecar_conn"](sidecar_db) as sconn:
                 de_id = shield["add_dead_end"](
                     sconn,
@@ -711,7 +762,7 @@ def inspeksi_konteks(
                     env_fingerprint=fp,
                     git_branch=git_ctx["branch"],
                     commit_sha=git_ctx["head"],
-                    ttl_days=int(opsi.get("ttl_days", 7)),
+                    ttl_days=ttl_val,
                 )
             return f"[Dead-End #{de_id}] Tersimpan (file={rel or '*'}, branch={git_ctx['branch']}@{git_ctx['head']}, fp={fp})."
 
@@ -724,7 +775,7 @@ def inspeksi_konteks(
             return f"[Dead-End #{int(de_id_raw)}] Ditandai RESOLVED." if ok else f"[Dead-End #{int(de_id_raw)}] Tidak ditemukan."
 
         return "[Dead-End] Target tidak valid. Gunakan 'list', 'add', atau 'resolve'."
-    except (FileNotFoundError, LookupError, ValueError, TypeError) as exc:
+    except (FileNotFoundError, LookupError, ValueError, TypeError, OverflowError) as exc:
         return f"[Karjimut Shield Error] {exc}"
 
 

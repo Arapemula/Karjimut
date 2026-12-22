@@ -135,23 +135,30 @@ def compute_env_fingerprint(
     parts: list[str] = [f"br:{ctx['branch']}", f"head:{ctx['head']}"]
 
     if rel_path:
-        norm = rel_path.replace("\\", "/").lstrip("./")
-        fp = root / norm
-        if fp.is_file():
+        norm = rel_path.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm and not norm.startswith("/") and ".." not in norm.split("/"):
+            fp = root / norm
             try:
-                parts.append(f"file:{hashlib.sha1(fp.read_bytes()).hexdigest()[:12]}")
+                if fp.resolve().is_relative_to(root) and fp.is_file():
+                    parts.append(f"file:{hashlib.sha1(fp.read_bytes()).hexdigest()[:12]}")
             except OSError:
                 pass
 
     if imported_files:
         for dep in sorted(set(imported_files))[:8]:
-            dep_norm = dep.replace("\\", "/").lstrip("./")
+            dep_norm = dep.replace("\\", "/")
+            while dep_norm.startswith("./"):
+                dep_norm = dep_norm[2:]
+            if not dep_norm or dep_norm.startswith("/") or ".." in dep_norm.split("/"):
+                continue
             dfp = root / dep_norm
-            if dfp.is_file():
-                try:
+            try:
+                if dfp.resolve().is_relative_to(root) and dfp.is_file():
                     parts.append(f"dep:{dep_norm}:{hashlib.sha1(dfp.read_bytes()).hexdigest()[:8]}")
-                except OSError:
-                    pass
+            except OSError:
+                pass
 
     for mrel in _MANIFEST_REL_CANDIDATES:
         mfp = root / mrel
