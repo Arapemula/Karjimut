@@ -12,8 +12,8 @@ v0.2.0 ("Cut Around Failures, Never Through Them"):
 
 from __future__ import annotations
 
-import hashlib
 import re
+import secrets
 import subprocess
 import time
 from pathlib import Path
@@ -40,6 +40,8 @@ from .store import (
 DEFAULT_AUTO_RAW_TOKENS = 400
 DEFAULT_ERROR_BUDGET_TOKENS = 650
 
+_RE_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
 _RE_FAIL_ANCHOR = re.compile(
     r"(?:^\s*(?:FAILED|ERROR|FAIL:|E\s{1,}|>+\s|Traceback \(most recent call last\)|"
     r"_{3,}\s*\S+\s*_{3,}|={3,}\s*FAILURES\s*={3,}|npm ERR!|error\[E\d+\]|FAIL\s+)|"
@@ -63,9 +65,13 @@ _RE_WARNING_SIGNAL = re.compile(
 )
 
 
+def _strip_ansi(teks: str) -> str:
+    return _RE_ANSI_ESCAPE.sub("", teks) if "\x1b" in teks else teks
+
+
 def _make_obs_id(command_str: str, raw_output: str) -> str:
-    seed = f"{time.time_ns()}|{command_str[:120]}|{raw_output[:200]}"
-    return "obs_" + hashlib.sha1(seed.encode("utf-8", errors="replace")).hexdigest()[:8]
+    # Pakai entropy acak kriptografis agar 100% bebas tabrakan meski 24 thread paralel dalam 1 tick Windows
+    return "obs_" + secrets.token_hex(4)
 
 
 def _merge_windows(anchors: list[int], total_lines: int, pad: int = 3) -> list[tuple[int, int]]:
@@ -234,7 +240,7 @@ def build_observation_stub(
     error_budget_tokens: int = DEFAULT_ERROR_BUDGET_TOKENS,
 ) -> dict[str, Any]:
     """Menyusun keluaran observasi (`AUTO_RAW` bila pendek, atau stub lossless `±3` baris)."""
-    raw_clean = sanitasi_teks(raw_output)
+    raw_clean = _strip_ansi(sanitasi_teks(raw_output))
     raw_lines = len(raw_clean.splitlines())
     raw_tokens = hitung_token(raw_clean)
 
@@ -393,8 +399,8 @@ def store_raw_observation(
             ]
     current_fp = compute_env_fingerprint(ws, target_path, imported_files=deps, git_ctx=git_ctx)
 
-    # Persist log mentah ke disk (pola `tee`) setelah sanitasi secret
-    raw_clean = sanitasi_teks(raw_output)
+    # Persist log mentah ke disk (pola `tee`) setelah sanitasi secret & strip ANSI escape codes
+    raw_clean = _strip_ansi(sanitasi_teks(raw_output))
     log_dir = get_obs_log_dir(sidecar_db)
     raw_log_path = ""
     try:

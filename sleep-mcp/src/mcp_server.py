@@ -452,13 +452,22 @@ def nilai_solusi(
                 miss_baru = miss_lama + 1
                 status_teks = "GAGAL (Confidence diturunkan 📉)"
 
-            # Pertahankan penanda [AST_DRIFT] saat catatan manual baru ditambahkan agar Sleep Cycle
-            # tidak mengira drift belum pernah diaudit lalu memotong confidence dua kali.
+            # Pertahankan penanda [AST_DRIFT] utuh (tidak terpotong di batas 400 char) saat catatan manual baru
+            # ditambahkan agar Sleep Cycle tidak mengira drift belum pernah diaudit lalu memotong confidence dua kali.
             catatan_simpan = catatan_bersih
             if catatan_bersih and "[AST_DRIFT]" in catatan_lama and "[AST_DRIFT]" not in catatan_bersih:
                 drift_idx = catatan_lama.find("[AST_DRIFT]")
-                drift_tail = catatan_lama[drift_idx:].strip()
-                catatan_simpan = f"{catatan_bersih} | {drift_tail}"[:400]
+                drift_tail = catatan_lama[drift_idx:].strip()[:400]
+                sisa_cat = 400 - len(drift_tail) - 3
+                if sisa_cat <= 0:
+                    catatan_simpan = drift_tail
+                else:
+                    cat_trim = (
+                        catatan_bersih[: max(1, sisa_cat - 1)].rstrip(" |") + "…"
+                        if len(catatan_bersih) > sisa_cat
+                        else catatan_bersih
+                    )
+                    catatan_simpan = f"{cat_trim} | {drift_tail}"
 
             is_stale_baru = 1 if conf_baru < 0.35 else 0
 
@@ -500,7 +509,8 @@ def nilai_solusi(
 # ---------------------------------------------------------------------------
 def _muat_context_shield() -> dict[str, Any] | None:
     """Lazy-loader aman untuk add-on `addons.context_shield` tanpa membebani startup."""
-    repo_root = Path(__file__).resolve().parents[2]
+    _parents = Path(__file__).resolve().parents
+    repo_root = _parents[2] if len(_parents) > 2 else _parents[-1]
     if (repo_root / "addons" / "context_shield").is_dir():
         root_str = str(repo_root)
         if root_str not in sys.path:

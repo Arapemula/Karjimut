@@ -489,6 +489,57 @@ def checkout(amount: int) -> bool:
             ).fetchone()
             self.assertEqual(dr_row["ktp_drift_ringkas"], "")
 
+    # 7. Regresi Red-Team Deep: batas 400-char catatan_evaluasi, alias modul pada SIDECAR_AST, & nilai_solusi panjang
+    def test_redteam_long_catatan_no_infinite_decay_and_module_alias_zero_fp(self) -> None:
+        from addons.context_shield.indexer import build_index
+        from src.mcp_server import nilai_solusi
+
+        # Tambahkan alias modul lowercase (seperti `_tentukan_project_root = tentukan_project_root` di config.py)
+        p_svc = self.ws / "pkg" / "payment_service.py"
+        p_svc.write_text(p_svc.read_text(encoding="utf-8") + "\n_charge_alias = charge_v2\n", encoding="utf-8")
+        build_index(self.ws, mine_git=False)
+
+        long_note = "M" * 395
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                kode = resolve_proyek(conn, "fintech-app", str(self.ws))
+                conn.execute(
+                    """
+                    INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, confidence, catatan_evaluasi)
+                    VALUES
+                      (30, ?, '#long', 'Cek `hilang_long.py` segera.', 0.80, ?),
+                      (31, ?, '#alias', 'Pada `payment_service.py`, panggil `_charge_alias()`.', 0.85, NULL)
+                    """,
+                    (kode, long_note, kode),
+                )
+            # 1. Audit #1 & #2 pada catatan manual 395 char -> [AST_DRIFT] tidak boleh terpotong & tidak boleh meluruh 2x
+            audit_drift_memori(conn, kode, str(self.ws))
+            r1 = conn.execute("SELECT confidence, catatan_evaluasi FROM laci_arsip WHERE id = 30").fetchone()
+            self.assertIn("[AST_DRIFT]", r1["catatan_evaluasi"])
+            self.assertLessEqual(len(r1["catatan_evaluasi"]), 400)
+            c1 = float(r1["confidence"])
+            self.assertAlmostEqual(c1, 0.52, places=2)
+
+            audit_drift_memori(conn, kode, str(self.ws))
+            c2 = float(conn.execute("SELECT confidence FROM laci_arsip WHERE id = 30").fetchone()["confidence"])
+            self.assertAlmostEqual(c2, c1, places=2)
+
+            # 2. Alias modul `_charge_alias` pada SIDECAR_AST tidak boleh dianggap drift (0% false positive!)
+            r_alias = conn.execute("SELECT confidence, catatan_evaluasi FROM laci_arsip WHERE id = 31").fetchone()
+            self.assertAlmostEqual(float(r_alias["confidence"]), 0.85, places=2)
+            self.assertIsNone(r_alias["catatan_evaluasi"])
+
+        # 3. nilai_solusi dengan catatan baru 390 char tetap melestarikan [AST_DRIFT] utuh (anti re-decay!)
+        nilai_solusi("fintech-app", 30, berhasil=False, catatan="X" * 390, path_workspace=str(self.ws))
+        with koneksi(self.db_path) as conn:
+            r3 = conn.execute("SELECT confidence, catatan_evaluasi FROM laci_arsip WHERE id = 30").fetchone()
+            self.assertIn("[AST_DRIFT]", r3["catatan_evaluasi"])
+            self.assertLessEqual(len(r3["catatan_evaluasi"]), 400)
+            c3 = float(r3["confidence"])
+            audit_drift_memori(conn, "fintech-app", str(self.ws))
+            c4 = float(conn.execute("SELECT confidence FROM laci_arsip WHERE id = 30").fetchone()["confidence"])
+            self.assertAlmostEqual(c4, c3, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -435,7 +435,9 @@ def _resolve_python_import(
 
     if level > 0:
         up = level - 1
-        base_parts = src_parts[:-up] if up > 0 and up <= len(src_parts) else (src_parts if up == 0 else ())
+        if up > len(src_parts):
+            return None
+        base_parts = src_parts[:-up] if up > 0 else src_parts
         mod_parts = tuple(p for p in module.split(".") if p)
         joined = "/".join(base_parts + mod_parts)
         if joined:

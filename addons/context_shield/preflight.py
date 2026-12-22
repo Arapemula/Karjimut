@@ -13,10 +13,12 @@ v0.2.0 ("Anti-Token-Reduction-Trap Edition"):
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import re
 import subprocess
 import time
+import warnings
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Sequence
@@ -258,6 +260,9 @@ def generate_preflight(
     full_file = ws / rel_path
 
     if auto_index:
+        if not full_file.is_file():
+            build_index(ws, db_path=str(sidecar_db))
+            raise FileNotFoundError(f"File target sudah tidak ditemukan di disk: {rel_path}")
         needs_sync = not sidecar_db.is_file()
         if not needs_sync:
             with sidecar_conn(sidecar_db) as conn:
@@ -458,6 +463,15 @@ def generate_preflight(
     # -----------------------------------------------------------------------
     lang = str(file_row["lang"]) if file_row is not None else "unknown"
     parser_mode = "EXACT_AST" if lang == "python" else "PARTIAL_REGEX"
+    if lang == "python" and not all_symbols and full_file.is_file():
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast.parse(full_file.read_text(encoding="utf-8", errors="replace"), filename=rel_path)
+        except SyntaxError:
+            parser_mode = "SYNTAX_ERROR_AST"
+        except OSError:
+            pass
     pr_val = float(rank_row["pagerank"]) if rank_row is not None else 0.0
     in_deg = int(rank_row["in_degree"]) if rank_row is not None else 0
     out_deg = int(rank_row["out_degree"]) if rank_row is not None else 0
@@ -584,11 +598,12 @@ def generate_preflight(
         trunc_flags.append("callers")
     trunc_txt = f"yes({','.join(trunc_flags)}; use --verbose)" if trunc_flags else "no"
     reexp_txt = "yes" if (is_reexport_hub or reexported_by) else "no"
-    rename_warn = (
-        "verify via LSP/grep before rename"
-        if parser_mode == "EXACT_AST"
-        else "PARTIAL REGEX — verify callers manually before edit/rename"
-    )
+    if parser_mode == "EXACT_AST":
+        rename_warn = "verify via LSP/grep before rename"
+    elif parser_mode == "SYNTAX_ERROR_AST":
+        rename_warn = "SYNTAX ERROR in source — inspect raw file and fix syntax first"
+    else:
+        rename_warn = "PARTIAL REGEX — verify callers manually before edit/rename"
     static_lines.append(
         f"ACCURACY: parser={parser_mode} | scope=NAVIGATE_ONLY ({rename_warn}) "
         f"| truncated={trunc_txt} | reexport_involved={reexp_txt}"

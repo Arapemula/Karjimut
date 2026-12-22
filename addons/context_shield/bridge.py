@@ -22,7 +22,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-_REPO_SLEEP_MCP = Path(__file__).resolve().parents[2] / "sleep-mcp"
+_BRIDGE_PARENTS = Path(__file__).resolve().parents
+_REPO_SLEEP_MCP = (_BRIDGE_PARENTS[2] if len(_BRIDGE_PARENTS) > 2 else _BRIDGE_PARENTS[-1]) / "sleep-mcp"
 
 _FALLBACK_SINONIM_ID_EN: dict[str, tuple[str, ...]] = {
     "koneksi": ("connection", "connect"),
@@ -56,8 +57,9 @@ _FALLBACK_SINONIM_ID_EN: dict[str, tuple[str, ...]] = {
 
 
 def _load_karjimut_helpers() -> tuple[Any, Any, Any, Any, Any, dict[str, tuple[str, ...]]]:
-    """Memuat helper dari Karjimut (atau fallback deterministik bila standalone)."""
-    for mod_prefix in ("karjimut", "src"):
+    """Memuat helper dari Karjimut (prioritaskan checkout lokal `sleep-mcp/src` agar tidak dibajak `site-packages`)."""
+    order = ("src", "karjimut") if _REPO_SLEEP_MCP.is_dir() else ("karjimut", "src")
+    for mod_prefix in order:
         if mod_prefix == "src" and _REPO_SLEEP_MCP.is_dir():
             p_str = str(_REPO_SLEEP_MCP)
             if p_str not in sys.path:

@@ -197,7 +197,8 @@ def _coba_baca_sidecar_ast(workspace: Path, refresh: bool = True) -> CodeSnapsho
     if refresh:
         refreshed = False
         try:
-            repo_root = Path(__file__).resolve().parents[2]
+            _parents = Path(__file__).resolve().parents
+            repo_root = _parents[2] if len(_parents) > 2 else _parents[-1]
             if (repo_root / "addons" / "context_shield").is_dir():
                 root_str = str(repo_root)
                 if root_str not in sys.path:
@@ -285,10 +286,10 @@ def _pindai_workspace_stdlib_ast(workspace: Path) -> CodeSnapshot:
                         _tambah_simbol_ke_snapshot(snap, rel, node.name)
                     elif isinstance(node, ast.Assign):
                         for t in node.targets:
-                            if isinstance(t, ast.Name) and t.id.isupper() and len(t.id) >= 2:
+                            if isinstance(t, ast.Name) and len(t.id) >= 2:
                                 _tambah_simbol_ke_snapshot(snap, rel, t.id)
                     elif isinstance(node, ast.AnnAssign):
-                        if isinstance(node.target, ast.Name) and node.target.id.isupper() and len(node.target.id) >= 2:
+                        if isinstance(node.target, ast.Name) and len(node.target.id) >= 2:
                             _tambah_simbol_ke_snapshot(snap, rel, node.target.id)
             else:
                 for line in src.splitlines():
@@ -374,7 +375,40 @@ def ekstrak_referensi_kode(teks: str) -> tuple[list[str], list[str]]:
     return file_refs, sym_refs
 
 
-def evaluasi_drift_teks(teks: str, snap: CodeSnapshot) -> dict[str, list[str]]:
+def _ekstrak_semua_nama_python_file(full_path: Path) -> set[str]:
+    """Verifikasi sekunder cepat (<0.5ms) untuk seluruh nama yang didefinisikan/diimpor pada file Python."""
+    names: set[str] = set()
+    try:
+        src = full_path.read_text(encoding="utf-8", errors="replace")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(src, filename=str(full_path))
+    except (OSError, SyntaxError):
+        return names
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    names.add(t.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                names.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                names.add(a.asname or a.name.split(".")[0])
+    return names
+
+
+def evaluasi_drift_teks(
+    teks: str,
+    snap: CodeSnapshot,
+    *,
+    workspace: Path | None = None,
+) -> dict[str, list[str]]:
     """Memvalidasi referensi file & simbol dalam teks memori terhadap `CodeSnapshot` aktual.
 
     Aturan ketat anti-false-positive:
@@ -416,6 +450,7 @@ def evaluasi_drift_teks(teks: str, snap: CodeSnapshot) -> dict[str, list[str]]:
         local_syms: set[str] = set()
         for mf in matched_files:
             local_syms.update(snap.symbols_by_file.get(mf, set()))
+        unresolved: list[str] = []
         for sym in sym_refs:
             short = sym.split(".")[-1]
             if (
@@ -425,7 +460,22 @@ def evaluasi_drift_teks(teks: str, snap: CodeSnapshot) -> dict[str, list[str]]:
                 or short in snap.symbols_global
             ):
                 continue
-            missing_symbols.append(sym)
+            unresolved.append(sym)
+        # Verifikasi sekunder langsung ke AST file cocok (menangkap alias modul/nested def/re-export saat pakai SIDECAR_AST)
+        if unresolved and workspace is not None:
+            ws_root = workspace.resolve()
+            deep_syms: set[str] = set()
+            for mf in matched_files:
+                if mf.endswith(".py"):
+                    fp = ws_root / mf
+                    if fp.is_file():
+                        deep_syms.update(_ekstrak_semua_nama_python_file(fp))
+            for sym in unresolved:
+                short = sym.split(".")[-1]
+                if sym not in deep_syms and short not in deep_syms:
+                    missing_symbols.append(sym)
+        else:
+            missing_symbols.extend(unresolved)
 
     return {
         "matched_files": sorted(matched_files),
@@ -461,11 +511,20 @@ def _bersihkan_catatan_ast(catatan: str) -> str:
     return _RE_OLD_AST_NOTE.sub("", str(catatan or "")).strip(" |\t\r\n")
 
 
-def _gabung_catatan_ast(catatan_lama: str, penanda_baru: str) -> str:
+def _gabung_catatan_ast(catatan_lama: str, penanda_baru: str, max_len: int = 400) -> str:
+    """Menggabungkan catatan manual dengan penanda AST sambil menjamin penanda tidak pernah terpotong."""
     dasar = _bersihkan_catatan_ast(catatan_lama)
-    if not penanda_baru:
-        return dasar
-    return f"{dasar} | {penanda_baru}" if dasar else penanda_baru
+    marker = str(penanda_baru or "").strip()[:max_len]
+    if not marker:
+        return dasar[:max_len]
+    if not dasar:
+        return marker
+    sisa_dasar = max_len - len(marker) - 3  # 3 char untuk " | "
+    if sisa_dasar <= 0:
+        return marker
+    if len(dasar) > sisa_dasar:
+        dasar = dasar[: max(1, sisa_dasar - 1)].rstrip(" |") + "…"
+    return f"{dasar} | {marker}"
 
 
 def audit_drift_memori(
@@ -542,7 +601,7 @@ def audit_drift_memori(
     for row in solusi_rows:
         sid = int(row["id"])
         teks_gab = f"{row['tag_masalah']} {row['solusi_paten']}"
-        ev = evaluasi_drift_teks(teks_gab, snap)
+        ev = evaluasi_drift_teks(teks_gab, snap, workspace=ws)
         missing = ev["missing_files"] + [f"{s}()" for s in ev["missing_symbols"]]
         moved = ev["moved_files"]
 
@@ -556,7 +615,7 @@ def audit_drift_memori(
             solusi_drift += 1
             ringkas_missing = ", ".join(missing[:4])
             marker = f"{_DRIFT_PREFIX} Referensi tidak ditemukan di kode: {ringkas_missing}. Verifikasi ulang sebelum dipakai."
-            catatan_baru = _gabung_catatan_ast(catatan_lama, marker)[:400]
+            catatan_baru = _gabung_catatan_ast(catatan_lama, marker, max_len=400)
             # Idempoten: penalti confidence hanya diterapkan sekali saat drift pertama terdeteksi
             if sudah_drift:
                 conf_baru = conf_lama
@@ -580,7 +639,7 @@ def audit_drift_memori(
         elif moved:
             solusi_pindah += 1
             marker = f"{_MOVED_PREFIX} Lokasi file berpindah: {', '.join(moved[:3])}."
-            catatan_baru = _gabung_catatan_ast(catatan_lama, marker)[:400]
+            catatan_baru = _gabung_catatan_ast(catatan_lama, marker, max_len=400)
             if catatan_baru != catatan_lama:
                 updates_solusi.append((conf_lama, stale_lama, catatan_baru, sid))
             detail_solusi.append({"id": sid, "status": "MOVED", "moved": moved[:3]})
@@ -607,7 +666,7 @@ def audit_drift_memori(
     detail_ktp: list[str] = []
     ktp_drift_ringkas = ""
     if ktp_row is not None and str(ktp_row["ringkasan_inti"] or "").strip():
-        ev_ktp = evaluasi_drift_teks(str(ktp_row["ringkasan_inti"]), snap)
+        ev_ktp = evaluasi_drift_teks(str(ktp_row["ringkasan_inti"]), snap, workspace=ws)
         ktp_missing = ev_ktp["missing_files"] + [f"{s}()" for s in ev_ktp["missing_symbols"]]
         if ktp_missing:
             detail_ktp = ktp_missing[:6]

@@ -719,6 +719,53 @@ export async function fetchInvoice(id: string) { return { id }; }
                 _parse_line_range(bad)
         self.assertEqual(_parse_line_range("10-20"), (10, 20))
 
+    # 13. Regresi Red-Team Deep: ANSI stripping, obs_id burst uniqueness, deep relative import, syntax error badge, deleted file
+    def test_redteam_ansi_burst_relimport_syntax_and_deleted_file(self) -> None:
+        import concurrent.futures
+        from addons.context_shield.indexer import _resolve_python_import
+        from addons.context_shield.observer import build_observation_stub
+
+        self._write_mini_workspace()
+
+        # 1. ANSI color escape codes pada pytest harus bersih & tidak memecah kompresi
+        ansi_lines = [f"tests/test_x.py::test_ok_{i:03d} \x1b[32mPASSED\x1b[0m" for i in range(1, 140)]
+        ansi_lines.extend(
+            [
+                "\x1b[31mFAILED\x1b[0m tests/test_x.py::test_charge - ValueError: bad",
+                "\x1b[1;31mE       AssertionError: expected 10 != 20\x1b[0m",
+                "\x1b[31m=================== 1 failed, 139 passed in 1.5s ===================\x1b[0m",
+            ]
+        )
+        stub = build_observation_stub(
+            obs_id="obs_ansi99", command_str="pytest --color=yes", exit_code=1, raw_output="\n".join(ansi_lines)
+        )
+        self.assertNotIn("\x1b[", stub["stub_output"])
+        self.assertIn("AssertionError: expected 10 != 20", stub["stub_output"])
+        self.assertLess(stub["stub_tokens"], stub["raw_tokens"] * 0.45)
+
+        # 2. Burst 24 thread paralel dengan command & output identik -> 24/24 obs_id unik (0 collision!)
+        def _mk(_i: int) -> str:
+            return store_raw_observation(self.ws, "same_cmd", exit_code=0, raw_output="same ok")["obs_id"]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            obs_ids = list(ex.map(_mk, range(24)))
+        self.assertEqual(len(set(obs_ids)), 24)
+
+        # 3. Relative import melampaui kedalaman direktori (`from ....foo` di root) wajib mengembalikan None
+        self.assertIsNone(_resolve_python_import("a.py", "foo", 4, {"a.py", "foo.py"}, {"foo": ["foo.py"]}))
+
+        # 4. File Python dengan SyntaxError wajib melaporkan parser=SYNTAX_ERROR_AST (bukan EXACT_AST)
+        broken_fp = self.ws / "pkg" / "broken_syn.py"
+        broken_fp.write_text("def oops(:\n    return 1\n", encoding="utf-8")
+        build_index(self.ws, mine_git=False)
+        card_broken = generate_preflight(self.ws, "pkg/broken_syn.py", auto_index=False)
+        self.assertIn("parser=SYNTAX_ERROR_AST", card_broken["static_prefix"])
+
+        # 5. File yang sudah dihapus dari disk -> auto_index=True wajib menolak (FileNotFoundError), bukan kartu basi
+        broken_fp.unlink()
+        with self.assertRaises(FileNotFoundError):
+            generate_preflight(self.ws, "pkg/broken_syn.py", auto_index=True)
+
 
 if __name__ == "__main__":
     unittest.main()

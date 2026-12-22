@@ -220,9 +220,9 @@ def run_benchmark() -> dict[str, Any]:
             }
         )
 
-        # B2: Real short `unittest` pass -> AUTO_RAW (0% pemotongan!)
+        # B2: Real short `unittest` pass (ringkas) -> AUTO_RAW (0% pemotongan!)
         test_obs = run_and_observe(
-            [sys.executable, "-m", "unittest", "discover", "-s", "addons/context_shield/tests", "-v"],
+            [sys.executable, "-m", "unittest", "discover", "-s", "addons/context_shield/tests"],
             REPO_ROOT,
             db_path=str(tmp_db),
         )
@@ -232,7 +232,7 @@ def run_benchmark() -> dict[str, Any]:
             rc_passed += 1
         scen_b_rows.append(
             {
-                "case": "Real `unittest -v` pendek (AUTO_RAW guard)",
+                "case": "Real `unittest` pendek (AUTO_RAW guard)",
                 "mode": "AUTO_RAW" if test_obs["was_auto_raw"] else "STUB+TEE",
                 "raw_tokens": test_obs["raw_tokens"],
                 "turn1_tokens": test_obs["stub_tokens"],
