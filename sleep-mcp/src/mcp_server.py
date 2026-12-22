@@ -15,10 +15,14 @@ Primitif MCP:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+
+from .archive_manager import _path_workspace_diizinkan
 
 from .config import (
     AKTIVITAS_READ_KTP,
@@ -47,6 +51,7 @@ from .db import (
 from .fts_search import cari_solusi_fts_conn
 from .idle_watcher import IdleWatcherDaemon
 from .log_parser import bersihkan_injeksi_memori, normalisasi_spasi, sanitasi_pesan_error
+from .self_healing import audit_drift_memori
 from .tokenizer_utils import hitung_token
 
 logger = setup_logging("sleep_mcp.server")
@@ -60,7 +65,8 @@ mcp = FastMCP(
         "1) Panggil `baca_ktp_proyek(kode_proyek, path_workspace)` secara OTOMATIS di awal sesi koding baru. "
         "2) Panggil `titip_catatan_kerja(kode_proyek, ringkasan_aksi, path_workspace)` secara OTOMATIS setiap selesai membuat fitur, mengedit kode, atau memperbaiki bug. "
         "3) Panggil `cari_laci_solusi(kode_proyek, kata_kunci, path_workspace)` secara OTOMATIS setiap menemui error sebelum trial-and-error. "
-        "4) Panggil `nilai_solusi(kode_proyek, id_solusi, berhasil)` setelah mencoba solusi dari Laci Arsip."
+        "4) Panggil `nilai_solusi(kode_proyek, id_solusi, berhasil)` setelah mencoba solusi dari Laci Arsip. "
+        "5) Gunakan `inspeksi_konteks(mode, path_workspace, target)` secara opsional untuk Pre-Flight AST/blast-radius, tarik log observasi lossless, dead-end guard, atau audit AST drift."
     ),
 )
 
@@ -157,6 +163,17 @@ def baca_ktp_proyek(kode_proyek: str, path_workspace: str | None = None) -> str:
                 (kode, STATUS_PENDING),
             ).fetchall()
 
+            drift_notice = ""
+            try:
+                drift_row = conn.execute(
+                    "SELECT ktp_drift_ringkas FROM audit_drift_memori WHERE kode_proyek = ?",
+                    (kode,),
+                ).fetchone()
+                if drift_row and str(drift_row["ktp_drift_ringkas"] or "").strip():
+                    drift_notice = str(drift_row["ktp_drift_ringkas"]).strip()
+            except Exception:
+                drift_notice = ""
+
             if ktp_row is None:
                 respons = (
                     f"[KTP Proyek '{kode}': Baru Diinisialisasi]\n"
@@ -169,16 +186,19 @@ def baca_ktp_proyek(kode_proyek: str, path_workspace: str | None = None) -> str:
                     if settings.ktp_max_tokens <= 0
                     else f"{ktp_row['jumlah_token']}/{settings.ktp_max_tokens}"
                 )
-                respons = (
-                    f"[KTP Proyek: {kode} | Versi: {ktp_row['versi_ktp']} | "
-                    f"Token: {info_token} | Update: {ktp_row['waktu_update']}]\n"
-                    f"{ktp_row['ringkasan_inti']}"
-                )
+                # Cache-Friendly Ordering: blok statis (KTP Core) selalu di awal prefix;
+                # metadata volatil (versi, timestamp, hot-buffer, drift, peringatan tim) di ekor.
+                tail_parts: list[str] = [
+                    f"[KTP Meta: Versi {ktp_row['versi_ktp']} | Token: {info_token} | Update: {ktp_row['waktu_update']}]"
+                ]
                 if pending_rows:
                     cuplikan = "; ".join(
                         f"#{r['id']}: {str(r['isi_log']).splitlines()[0][:100]}" for r in pending_rows
                     )
-                    respons += f"\n[Hot-Buffer Pending ({total_pending} catatan): {cuplikan}]"
+                    tail_parts.append(f"[Hot-Buffer Pending ({total_pending} catatan): {cuplikan}]")
+                if drift_notice:
+                    tail_parts.append(f"[AST Drift Notice: {drift_notice}]")
+                respons = f"[KTP Proyek: {kode}]\n{ktp_row['ringkasan_inti']}\n" + "\n".join(tail_parts)
             if peringatan_tim:
                 respons += f"\n{peringatan_tim}"
             token_aktual = hitung_token(respons)
@@ -350,9 +370,13 @@ def cari_laci_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | No
                 conf_val = item.get("confidence", 0.7)
                 info_parts.append(f"Conf: {conf_val}")
                 skor_info = f" | {', '.join(info_parts)}" if info_parts else ""
+                cat_ev = str(item.get("catatan_evaluasi") or "")
+                baris_drift = ""
+                if "[AST_DRIFT]" in cat_ev or "[AST_MOVED]" in cat_ev:
+                    baris_drift = f"\n   Peringatan: {cat_ev}"
                 baris_hasil.append(
                     f"{idx}. [ID #{item['id']} | {item['tag_masalah']}{skor_info}]\n"
-                    f"   Solusi: {item['solusi_paten']}"
+                    f"   Solusi: {item['solusi_paten']}{baris_drift}"
                 )
             respons = "\n".join(baris_hasil)
 
@@ -462,7 +486,250 @@ def nilai_solusi(
 
 
 # ---------------------------------------------------------------------------
-# 6. Fungsi Alias Python Internal (Tanpa duplikasi skema @mcp.tool agar hemat token konteks)
+# 6. MCP Meta-Tool Ramping: inspeksi_konteks (Context Shield + Self-Healing Drift)
+# ---------------------------------------------------------------------------
+def _muat_context_shield() -> dict[str, Any] | None:
+    """Lazy-loader aman untuk add-on `addons.context_shield` tanpa membebani startup."""
+    repo_root = Path(__file__).resolve().parents[2]
+    if (repo_root / "addons" / "context_shield").is_dir():
+        root_str = str(repo_root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+    try:
+        from addons.context_shield.cli import _parse_line_range
+        from addons.context_shield.observer import retrieve_observation
+        from addons.context_shield.preflight import (
+            compute_env_fingerprint,
+            generate_preflight,
+            get_git_context,
+            resolve_target_rel_path,
+        )
+        from addons.context_shield.store import (
+            add_dead_end,
+            get_sidecar_db_path,
+            get_stats,
+            list_dead_ends,
+            resolve_dead_end,
+            sidecar_conn,
+        )
+
+        return {
+            "parse_line_range": _parse_line_range,
+            "retrieve_observation": retrieve_observation,
+            "compute_env_fingerprint": compute_env_fingerprint,
+            "generate_preflight": generate_preflight,
+            "get_git_context": get_git_context,
+            "resolve_target_rel_path": resolve_target_rel_path,
+            "add_dead_end": add_dead_end,
+            "get_sidecar_db_path": get_sidecar_db_path,
+            "get_stats": get_stats,
+            "list_dead_ends": list_dead_ends,
+            "resolve_dead_end": resolve_dead_end,
+            "sidecar_conn": sidecar_conn,
+        }
+    except Exception:
+        return None
+
+
+@mcp.tool(
+    name="inspeksi_konteks",
+    description=(
+        "Context Shield & Self-Healing hemat token (1 meta-tool, tanpa eksekusi shell). "
+        "mode='preflight' (peta AST, blast radius & dead-end untuk file `target`), "
+        "'get' (tarik baris lossless dari `obs_id`), 'dead_end' (`target`: list/add/resolve), "
+        "'drift' (audit kesesuaian memori vs kode AST), atau 'stats'."
+    ),
+)
+def inspeksi_konteks(
+    mode: str,
+    path_workspace: str,
+    target: str = "",
+    kode_proyek: str | None = None,
+    opsi_json: str = "",
+) -> str:
+    """Meta-tool MCP ramping yang menyatukan Context Shield (read/index) & Self-Healing AST Drift."""
+    settings = get_settings()
+    aksi = (mode or "").strip().lower()
+    if aksi not in {"preflight", "get", "dead_end", "drift", "stats"}:
+        return "[Karjimut Shield] Mode tidak valid. Pilih salah satu: preflight, get, dead_end, drift, stats."
+
+    ws_raw = (path_workspace or "").replace("\x00", "").strip()
+    if not ws_raw:
+        return "[Karjimut Shield] Parameter path_workspace wajib diisi."
+    ws = Path(ws_raw)
+    if not _path_workspace_diizinkan(ws):
+        return "[Karjimut Shield] path_workspace tidak valid atau tidak diizinkan."
+
+    opsi: dict[str, Any] = {}
+    if opsi_json and str(opsi_json).strip():
+        try:
+            parsed_opt = json.loads(opsi_json)
+            if not isinstance(parsed_opt, dict):
+                return "[Karjimut Shield] Parameter opsi_json harus berupa objek JSON."
+            opsi = parsed_opt
+        except json.JSONDecodeError as exc:
+            return f"[Karjimut Shield] Format opsi_json tidak valid: {exc}"
+
+    kode_input = kode_proyek or ws.resolve().name
+    try:
+        normalisasi_kode_proyek(kode_input)
+    except ValueError as exc:
+        return f"[Karjimut Shield] Parameter kode_proyek tidak valid: {exc}"
+
+    # Mode `drift` berjalan mandiri langsung di core (tidak bergantung pada add-on)
+    if aksi == "drift":
+        with koneksi(settings.db_path) as conn:
+            with transaksi(conn):
+                kode = resolve_proyek(conn, kode_input, str(ws.resolve()))
+            res = audit_drift_memori(conn, kode, str(ws.resolve()))
+        if res["status"] != "COMPLETED":
+            return f"[Karjimut Self-Healing] Audit dilewati: {res.get('reason', 'workspace tidak tersedia')}."
+        baris = [
+            f"[Karjimut Self-Healing | {kode} | {res['sumber_indeks']} | {res['files_scanned']} files]",
+            f"Solusi diperiksa: {res['solusi_diperiksa']} | Drift: {res['solusi_drift']} | "
+            f"Pindah: {res['solusi_pindah']} | Pulih: {res['solusi_pulih']} | KTP Drift: {res['ktp_drift']}",
+        ]
+        if res.get("ktp_drift_ringkas"):
+            baris.append(f"KTP: {res['ktp_drift_ringkas']}")
+        for d in res.get("detail_solusi", [])[:8]:
+            if d["status"] == "DRIFT":
+                baris.append(
+                    f"  - Solusi #{d['id']} [DRIFT]: {', '.join(d['missing'])} "
+                    f"(conf {d['confidence_before']} -> {d['confidence_after']})"
+                )
+            elif d["status"] == "MOVED":
+                baris.append(f"  - Solusi #{d['id']} [MOVED]: {', '.join(d['moved'])}")
+            elif d["status"] == "RECOVERED":
+                baris.append(f"  - Solusi #{d['id']} [RECOVERED]: conf -> {d['confidence_after']}")
+        return "\n".join(baris)
+
+    shield = _muat_context_shield()
+    if shield is None:
+        return (
+            "[Karjimut Shield] Modul `addons.context_shield` tidak ditemukan pada instalasi ini. "
+            "Mode 'drift' tetap tersedia langsung, atau jalankan dari repositori yang menyertakan `addons/context_shield`."
+        )
+
+    # Sidecar DB selalu dikurung di dalam <path_workspace>/.karjimut/workspace_index.db (anti path traversal)
+    try:
+        if aksi == "preflight":
+            if not (target or "").strip():
+                return "[Karjimut Shield] Parameter `target` (path/nama file) wajib diisi untuk mode='preflight'."
+            res = shield["generate_preflight"](
+                ws.resolve(),
+                target.strip(),
+                karjimut_db_path=settings.db_path,
+                kode_proyek=kode_input,
+                include_ktp=bool(opsi.get("include_ktp", False)),
+                verbose=bool(opsi.get("verbose", False)),
+            )
+            return str(res["card_text"])
+
+        if aksi == "get":
+            if not (target or "").strip():
+                return "[Karjimut Shield] Parameter `target` (obs_id) wajib diisi untuk mode='get'."
+            s_ln, e_ln = shield["parse_line_range"](opsi.get("lines"))
+            res = shield["retrieve_observation"](
+                target.strip(),
+                ws.resolve(),
+                start_line=s_ln,
+                end_line=e_ln,
+                grep=opsi.get("grep"),
+                max_lines=max(1, min(200, int(opsi.get("max_lines", 80)))),
+            )
+            return str(res["content"])
+
+        sidecar_db = shield["get_sidecar_db_path"](ws.resolve())
+        if aksi == "stats":
+            with shield["sidecar_conn"](sidecar_db) as sconn:
+                st = shield["get_stats"](sconn)
+            return (
+                f"[Context Shield Stats]\n"
+                f"Indexed: {st['files_indexed']} files, {st['symbols_indexed']} symbols, "
+                f"{st['edges_indexed']} edges, {st['reexports_indexed']} reexports, "
+                f"{st['co_change_pairs']} git co-changes\n"
+                f"Observations: {st['observations_count']} runs (auto_raw={st['obs_auto_raw_count']}) | "
+                f"saved {st['obs_tokens_saved']:,} tok ({st['obs_savings_pct']}%)\n"
+                f"Dead-Ends: {st['dead_ends_active']} active, {st['dead_ends_resolved']} resolved"
+            )
+
+        # aksi == "dead_end"
+        sub = (target or "list").strip().lower()
+        if sub == "list":
+            rel_filter = opsi.get("file")
+            if rel_filter:
+                try:
+                    rel_filter = shield["resolve_target_rel_path"](ws.resolve(), str(rel_filter), sidecar_db)
+                except (FileNotFoundError, ValueError):
+                    rel_filter = str(rel_filter).replace("\\", "/").lstrip("./")
+            with shield["sidecar_conn"](sidecar_db) as sconn:
+                items = shield["list_dead_ends"](
+                    sconn,
+                    target_path=rel_filter,
+                    git_branch=opsi.get("branch"),
+                    include_all=bool(opsi.get("all", False)),
+                )
+            if not items:
+                return "[Dead-End] Kosong."
+            return "\n".join(
+                f"#{it['id']} [{it['status']} | {it.get('git_branch') or '-'}@{it.get('commit_sha') or '-'}] "
+                f"file={it['target_path'] or '*'} | err={it['error_sig']} | coba={it['approach']} | alasan={it['reason']}"
+                for it in items
+            )
+
+        if sub == "add":
+            err_sig = str(opsi.get("error") or "").strip()
+            approach = str(opsi.get("approach") or "").strip()
+            reason = str(opsi.get("reason") or "").strip()
+            if not err_sig or not approach or not reason:
+                return "[Dead-End] opsi_json wajib memuat 'error', 'approach', dan 'reason'."
+            rel = ""
+            if opsi.get("file"):
+                try:
+                    rel = shield["resolve_target_rel_path"](ws.resolve(), str(opsi["file"]), sidecar_db)
+                except (FileNotFoundError, ValueError):
+                    rel = str(opsi["file"]).replace("\\", "/").lstrip("./")
+            git_ctx = shield["get_git_context"](ws.resolve())
+            deps: list[str] = []
+            if rel and sidecar_db.is_file():
+                with shield["sidecar_conn"](sidecar_db) as sconn:
+                    deps = [
+                        str(r["target_path"])
+                        for r in sconn.execute(
+                            "SELECT DISTINCT target_path FROM edges WHERE source_path = ? AND edge_type = 'IMPORT' LIMIT 8",
+                            (rel,),
+                        ).fetchall()
+                    ]
+            fp = shield["compute_env_fingerprint"](ws.resolve(), rel, imported_files=deps, git_ctx=git_ctx)
+            with shield["sidecar_conn"](sidecar_db) as sconn:
+                de_id = shield["add_dead_end"](
+                    sconn,
+                    error_sig=err_sig,
+                    approach=approach,
+                    reason=reason,
+                    target_path=rel,
+                    env_fingerprint=fp,
+                    git_branch=git_ctx["branch"],
+                    commit_sha=git_ctx["head"],
+                    ttl_days=int(opsi.get("ttl_days", 7)),
+                )
+            return f"[Dead-End #{de_id}] Tersimpan (file={rel or '*'}, branch={git_ctx['branch']}@{git_ctx['head']}, fp={fp})."
+
+        if sub == "resolve":
+            de_id_raw = opsi.get("id")
+            if de_id_raw is None:
+                return "[Dead-End] opsi_json wajib memuat 'id' untuk resolve."
+            with shield["sidecar_conn"](sidecar_db) as sconn:
+                ok = shield["resolve_dead_end"](sconn, int(de_id_raw))
+            return f"[Dead-End #{int(de_id_raw)}] Ditandai RESOLVED." if ok else f"[Dead-End #{int(de_id_raw)}] Tidak ditemukan."
+
+        return "[Dead-End] Target tidak valid. Gunakan 'list', 'add', atau 'resolve'."
+    except (FileNotFoundError, LookupError, ValueError, TypeError) as exc:
+        return f"[Karjimut Shield Error] {exc}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Fungsi Alias Python Internal (Tanpa duplikasi skema @mcp.tool agar hemat token konteks)
 # ---------------------------------------------------------------------------
 def baca_core_proyek(kode_proyek: str, path_workspace: str | None = None) -> str:
     """Customer-friendly alias untuk membaca Core Proyek (Lapis 1)."""

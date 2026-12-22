@@ -83,6 +83,7 @@ from .log_parser import (
     ringkas_stack_trace,
     sanitasi_pesan_error,
 )
+from .self_healing import audit_drift_memori
 
 logger = setup_logging("sleep_mcp.consolidator")
 
@@ -107,6 +108,7 @@ class HasilKonsolidasi:
     arsip_insert: int = 0
     arsip_update: int = 0
     detail_arsip: list[dict[str, Any]] = field(default_factory=list)
+    drift_audit: dict[str, Any] = field(default_factory=dict)
     durasi_detik: float = 0.0
 
     @property
@@ -315,14 +317,26 @@ def jalankan_sleep_cycle(
                 kompaksi_antrean_lama(conn, kode)
                 perbarui_log_pembelajaran(conn, kode)
 
-            # Operasi berat (ONNX embedding & I/O file JSON tim) dijalankan DI LUAR transaksi BEGIN IMMEDIATE
-            # agar tidak pernah menahan write-lock SQLite.
+            # Operasi berat (ONNX embedding, Self-Healing AST audit, & I/O file JSON tim)
+            # dijalankan DI LUAR transaksi BEGIN IMMEDIATE agar tidak pernah menahan write-lock SQLite.
             sinkron_vektor_laci_arsip(conn, limit=50)
+            if s.self_healing_enabled:
+                try:
+                    hasil.drift_audit = audit_drift_memori(conn, kode)
+                except Exception as exc_sh:
+                    logger.debug("[%s] Self-Healing AST audit dilewati: %s", kode, exc_sh)
             ekspor_memori_tim(conn, kode)
             hasil.status = "SUCCESS"
+            drift_note = ""
+            if hasil.drift_audit.get("status") == "COMPLETED":
+                sd = int(hasil.drift_audit.get("solusi_drift", 0))
+                kd = int(hasil.drift_audit.get("ktp_drift", 0))
+                if sd > 0 or kd > 0:
+                    drift_note = f" Self-Healing AST: {sd} solusi drift, {kd} KTP drift."
             hasil.pesan = (
                 f"Sleep Cycle selesai: {len(batch_ids)} log dirangkum, KTP v{hasil.versi_ktp} "
                 f"({hasil.jumlah_token_ktp} token), arsip +{hasil.arsip_insert} baru / {hasil.arsip_update} diperbarui."
+                f"{drift_note}"
             )
             logger.info("[%s] %s", kode, hasil.pesan)
         except Exception as exc:
@@ -389,6 +403,7 @@ __all__ = [
     "ambil_konteks",
     "ambil_team_secret",
     "audit_berkas_team_memory",
+    "audit_drift_memori",
     "auto_bootstrap_workspace",
     "bangun_tag_gejala",
     "bersihkan_injeksi_memori",

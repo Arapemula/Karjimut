@@ -213,6 +213,7 @@ class Settings:
     require_team_signature: bool = False
     trust_unsigned_team_rules: bool = False
     ktp_max_rules: int = 0
+    self_healing_enabled: bool = True
 
     @property
     def llm_aktif(self) -> bool:
@@ -285,6 +286,7 @@ def get_settings() -> Settings:
         require_team_signature=_env_bool("KARJIMUT_REQUIRE_TEAM_SIGNATURE", False),
         trust_unsigned_team_rules=_env_bool("KARJIMUT_TRUST_UNSIGNED_TEAM_RULES", False),
         ktp_max_rules=_env_int("KTP_MAX_RULES", 0, minimum=0),
+        self_healing_enabled=_env_bool("KARJIMUT_SELF_HEALING", True),
     )
 
 

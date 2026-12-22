@@ -169,6 +169,17 @@ DDL_TABEL: tuple[str, ...] = (
         FOREIGN KEY (solusi_id) REFERENCES laci_arsip(id) ON DELETE CASCADE
     );
     """,
+    # 11. Status audit Self-Healing Memory (AST Drift per proyek)
+    """
+    CREATE TABLE IF NOT EXISTS audit_drift_memori (
+        kode_proyek TEXT PRIMARY KEY,
+        ktp_drift_ringkas TEXT NOT NULL DEFAULT '',
+        jumlah_solusi_drift INTEGER NOT NULL DEFAULT 0,
+        jumlah_ktp_drift INTEGER NOT NULL DEFAULT 0,
+        sumber_indeks TEXT NOT NULL DEFAULT '',
+        waktu_audit TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
 )
 
 DDL_TRIGGER: tuple[str, ...] = (
