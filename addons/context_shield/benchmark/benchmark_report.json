@@ -1,0 +1,214 @@
+{
+  "timestamp": "2026-12-22 10:34:20",
+  "version": "0.2.0",
+  "indexing": {
+    "cold": {
+      "db_path": "<temp>/bench_workspace_index.db",
+      "files_total": 43,
+      "files_updated": 43,
+      "files_skipped": 0,
+      "files_removed": 0,
+      "symbols_total": 538,
+      "edges_total": 1017,
+      "reexports_total": 54,
+      "git_cochanges": {
+        "skipped": false,
+        "head": "ef91e37134e17b5a36a516b90f1fe17dba158125",
+        "commits_eligible": 24,
+        "pairs": 97
+      },
+      "elapsed_ms": 2604.2
+    },
+    "warm_incremental": {
+      "db_path": "<temp>/bench_workspace_index.db",
+      "files_total": 43,
+      "files_updated": 0,
+      "files_skipped": 43,
+      "files_removed": 0,
+      "symbols_total": 538,
+      "edges_total": 1017,
+      "reexports_total": 54,
+      "git_cochanges": {
+        "skipped": true,
+        "reason": "HEAD tidak berubah",
+        "pairs": 97,
+        "head": "ef91e37134e17b5a36a516b90f1fe17dba158125"
+      },
+      "elapsed_ms": 160.11
+    }
+  },
+  "scenario_a_navigation": {
+    "rows": [
+      {
+        "file": "sleep-mcp/src/archive_manager.py",
+        "lines": 1135,
+        "baseline_tokens": 12410,
+        "preflight_tokens": 1361,
+        "preflight_plus_zoom_tokens": 1954,
+        "reduction_card_pct": 89.03,
+        "reduction_zoom_pct": 84.25,
+        "gt_callers": 6,
+        "matched_callers": 6,
+        "blast_radius_recall_pct": 100.0,
+        "direct_callers": 4,
+        "transitive_callers": 5,
+        "constants_exposed": 0,
+        "git_couplings": 0,
+        "eff_5turn_base": 19856,
+        "eff_5turn_shield": 3569,
+        "latency_ms": 64.7
+      },
+      {
+        "file": "sleep-mcp/src/run.py",
+        "lines": 928,
+        "baseline_tokens": 10948,
+        "preflight_tokens": 1154,
+        "preflight_plus_zoom_tokens": 1749,
+        "reduction_card_pct": 89.46,
+        "reduction_zoom_pct": 84.02,
+        "gt_callers": 2,
+        "matched_callers": 2,
+        "blast_radius_recall_pct": 100.0,
+        "direct_callers": 3,
+        "transitive_callers": 0,
+        "constants_exposed": 8,
+        "git_couplings": 4,
+        "eff_5turn_base": 17517,
+        "eff_5turn_shield": 3242,
+        "latency_ms": 42.79
+      },
+      {
+        "file": "sleep-mcp/src/fts_search.py",
+        "lines": 773,
+        "baseline_tokens": 9206,
+        "preflight_tokens": 1460,
+        "preflight_plus_zoom_tokens": 2104,
+        "reduction_card_pct": 84.14,
+        "reduction_zoom_pct": 77.15,
+        "gt_callers": 7,
+        "matched_callers": 7,
+        "blast_radius_recall_pct": 100.0,
+        "direct_callers": 10,
+        "transitive_callers": 0,
+        "constants_exposed": 6,
+        "git_couplings": 0,
+        "eff_5turn_base": 14730,
+        "eff_5turn_shield": 4381,
+        "latency_ms": 43.11
+      },
+      {
+        "file": "sleep-mcp/src/mcp_server.py",
+        "lines": 525,
+        "baseline_tokens": 5680,
+        "preflight_tokens": 1067,
+        "preflight_plus_zoom_tokens": 1630,
+        "reduction_card_pct": 81.21,
+        "reduction_zoom_pct": 71.3,
+        "gt_callers": 3,
+        "matched_callers": 3,
+        "blast_radius_recall_pct": 100.0,
+        "direct_callers": 6,
+        "transitive_callers": 0,
+        "constants_exposed": 3,
+        "git_couplings": 1,
+        "eff_5turn_base": 9088,
+        "eff_5turn_shield": 3039,
+        "latency_ms": 148.97
+      },
+      {
+        "file": "sleep-mcp/src/config.py",
+        "lines": 303,
+        "baseline_tokens": 8875,
+        "preflight_tokens": 1499,
+        "preflight_plus_zoom_tokens": 2038,
+        "reduction_card_pct": 83.11,
+        "reduction_zoom_pct": 77.04,
+        "gt_callers": 20,
+        "matched_callers": 20,
+        "blast_radius_recall_pct": 100.0,
+        "direct_callers": 22,
+        "transitive_callers": 0,
+        "constants_exposed": 16,
+        "git_couplings": 4,
+        "eff_5turn_base": 14200,
+        "eff_5turn_shield": 3856,
+        "latency_ms": 49.07
+      }
+    ],
+    "total_baseline_tokens": 47119,
+    "total_preflight_tokens": 6541,
+    "total_preflight_plus_zoom_tokens": 9475,
+    "overall_card_reduction_pct": 86.12,
+    "overall_zoom_reduction_pct": 79.89,
+    "eff_5turn_savings_pct": 76.01,
+    "blast_radius_recall_pct": 100.0,
+    "gt_callers_matched": 38,
+    "gt_callers_total": 38
+  },
+  "scenario_b_observations": {
+    "rows": [
+      {
+        "case": "Real `git log --stat -n 30`",
+        "mode": "STUB+TEE",
+        "raw_tokens": 6091,
+        "turn1_tokens": 154,
+        "with_get_tokens": 240,
+        "savings_turn1_pct": 97.47,
+        "root_cause_turn1": "N/A (info)"
+      },
+      {
+        "case": "Real `unittest -v` pendek (AUTO_RAW guard)",
+        "mode": "AUTO_RAW",
+        "raw_tokens": 399,
+        "turn1_tokens": 411,
+        "with_get_tokens": 411,
+        "savings_turn1_pct": -3.01,
+        "root_cause_turn1": "PASS (100% utuh)"
+      },
+      {
+        "case": "Exit=0 verbose dgn SyntaxWarning & 2 skipped",
+        "mode": "STUB+WARN",
+        "raw_tokens": 1844,
+        "turn1_tokens": 137,
+        "with_get_tokens": 137,
+        "savings_turn1_pct": 92.57,
+        "root_cause_turn1": "PASS (warn+skip utuh)"
+      },
+      {
+        "case": "Failing 165-test pytest (SQLITE_BUSY + Dead-End)",
+        "mode": "STUB+TEE",
+        "raw_tokens": 3110,
+        "turn1_tokens": 312,
+        "with_get_tokens": 312,
+        "savings_turn1_pct": 89.97,
+        "root_cause_turn1": "PASS (trace+line+DE)"
+      },
+      {
+        "case": "Failing 140-test pytest (AssertionError diff ±3)",
+        "mode": "STUB+TEE",
+        "raw_tokens": 1957,
+        "turn1_tokens": 270,
+        "with_get_tokens": 270,
+        "savings_turn1_pct": 86.2,
+        "root_cause_turn1": "PASS (diff+ctx utuh)"
+      }
+    ],
+    "total_raw_tokens": 13401,
+    "total_turn1_tokens": 1284,
+    "total_with_get_tokens": 1370,
+    "overall_turn1_savings_pct": 90.42,
+    "overall_with_get_savings_pct": 89.78,
+    "root_cause_retention_pct": 100.0,
+    "root_cause_passed": 4,
+    "root_cause_total": 4
+  },
+  "scenario_c_guardrails": {
+    "static_prefix_identical": true,
+    "volatile_tail_updated": true,
+    "branch_false_block_prevented": true,
+    "static_tokens": 1069,
+    "volatile_tokens": 200,
+    "cacheable_prefix_ratio_pct": 84.2,
+    "elapsed_ms": 117.46
+  }
+}
