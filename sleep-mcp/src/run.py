@@ -7,6 +7,7 @@ Memungkinkan pengguna menjalankan seluruh komponen Karjimut tanpa setup manual:
   karjimut test                       -> Jalankan seluruh Unit & Integration Test (pytest)
   karjimut benchmark                  -> Jalankan Simulasi Benchmark Efisiensi & Retensi Token
   karjimut mcp                        -> Jalankan FastMCP Server (stdio) + Embedded Idle Watcher
+  karjimut shield <subcmd>            -> Jalankan Context Shield CLI (index, preflight, exec, get, dead-end, stats)
   karjimut setup-ide                  -> Tampilkan / pasang otomatis konfigurasi MCP & Bootstrap Rules
   karjimut build-exe                  -> Kemas Karjimut menjadi aplikasi mandiri Karjimut.exe (PyInstaller)
 """
@@ -832,6 +833,13 @@ def menu_interaktif() -> None:
 
 
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "shield":
+        try:
+            from .context_shield.cli import main as shield_main
+        except ImportError:
+            from src.context_shield.cli import main as shield_main
+        sys.exit(shield_main(sys.argv[2:]))
+
     try:
         from . import __app_name__, __version__
     except Exception:
@@ -842,7 +850,7 @@ def main() -> None:
                 from karjimut import __app_name__, __version__
             except Exception:
                 __app_name__ = "Karjimut"
-                __version__ = "2.0.14"
+                __version__ = "2.1.0"
 
     parser = argparse.ArgumentParser(description="Karjimut One-Step Runner")
     parser.add_argument(
@@ -861,6 +869,7 @@ def main() -> None:
             "test",
             "benchmark",
             "mcp",
+            "shield",
             "setup",
             "setup-ide",
             "team-key",

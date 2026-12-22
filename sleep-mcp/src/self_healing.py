@@ -192,23 +192,31 @@ def _coba_baca_sidecar_ast(workspace: Path, refresh: bool = True) -> CodeSnapsho
     if not sidecar_db.is_file():
         return None
 
-    # Refresh inkremental cepat (~30-140ms) bila modul Context Shield tersedia di repo.
+    # Refresh inkremental cepat (~30-140ms) bila Context Shield tersedia (prioritas bundled `.context_shield`).
     # Bila refresh=True namun gagal/tidak tersedia, kembalikan None agar jatuh aman ke STDLIB_AST terbaru (tidak baca cache basi).
     if refresh:
         refreshed = False
         try:
-            _parents = Path(__file__).resolve().parents
-            repo_root = _parents[2] if len(_parents) > 2 else _parents[-1]
-            if (repo_root / "addons" / "context_shield").is_dir():
-                root_str = str(repo_root)
-                if root_str not in sys.path:
-                    sys.path.insert(0, root_str)
-                from addons.context_shield.indexer import build_index
+            from .context_shield.indexer import build_index
 
-                build_index(workspace, db_path=str(sidecar_db), mine_git=False)
-                refreshed = True
-        except Exception as exc:
-            logger.debug("Refresh inkremental Context Shield dilewati: %s", exc)
+            build_index(workspace, db_path=str(sidecar_db), mine_git=False)
+            refreshed = True
+        except Exception as exc_local:
+            logger.debug("Refresh bundled context_shield dilewati: %s", exc_local)
+        if not refreshed:
+            try:
+                _parents = Path(__file__).resolve().parents
+                repo_root = _parents[2] if len(_parents) > 2 else _parents[-1]
+                if (repo_root / "addons" / "context_shield").is_dir():
+                    root_str = str(repo_root)
+                    if root_str not in sys.path:
+                        sys.path.insert(0, root_str)
+                    from addons.context_shield.indexer import build_index as addon_build_index
+
+                    addon_build_index(workspace, db_path=str(sidecar_db), mine_git=False)
+                    refreshed = True
+            except Exception as exc:
+                logger.debug("Refresh inkremental Context Shield dilewati: %s", exc)
         if not refreshed:
             return None
 

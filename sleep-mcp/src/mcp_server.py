@@ -508,7 +508,42 @@ def nilai_solusi(
 # 6. MCP Meta-Tool Ramping: inspeksi_konteks (Context Shield + Self-Healing Drift)
 # ---------------------------------------------------------------------------
 def _muat_context_shield() -> dict[str, Any] | None:
-    """Lazy-loader aman untuk add-on `addons.context_shield` tanpa membebani startup."""
+    """Lazy-loader aman untuk Context Shield (prioritas subpaket bundled `karjimut.context_shield`)."""
+    try:
+        from .context_shield.cli import _parse_line_range
+        from .context_shield.observer import retrieve_observation
+        from .context_shield.preflight import (
+            compute_env_fingerprint,
+            generate_preflight,
+            get_git_context,
+            resolve_target_rel_path,
+        )
+        from .context_shield.store import (
+            add_dead_end,
+            get_sidecar_db_path,
+            get_stats,
+            list_dead_ends,
+            resolve_dead_end,
+            sidecar_conn,
+        )
+
+        return {
+            "parse_line_range": _parse_line_range,
+            "retrieve_observation": retrieve_observation,
+            "compute_env_fingerprint": compute_env_fingerprint,
+            "generate_preflight": generate_preflight,
+            "get_git_context": get_git_context,
+            "resolve_target_rel_path": resolve_target_rel_path,
+            "add_dead_end": add_dead_end,
+            "get_sidecar_db_path": get_sidecar_db_path,
+            "get_stats": get_stats,
+            "list_dead_ends": list_dead_ends,
+            "resolve_dead_end": resolve_dead_end,
+            "sidecar_conn": sidecar_conn,
+        }
+    except Exception:
+        pass
+
     _parents = Path(__file__).resolve().parents
     repo_root = _parents[2] if len(_parents) > 2 else _parents[-1]
     if (repo_root / "addons" / "context_shield").is_dir():
