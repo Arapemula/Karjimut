@@ -12,6 +12,7 @@ v0.2.0:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -233,9 +234,29 @@ def buka_karjimut_ro(db_path: Path) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def _resolve_kode_ro(conn: sqlite3.Connection, kode_proyek: str) -> str:
-    """Mengikuti alias proyek secara read-only tanpa pernah menulis ke `peta_workspace`."""
+def _hash_path_workspace_ro(path_workspace: str | Path) -> str:
+    """Hash 16-hex identik dengan `db.hash_path_workspace` untuk lookup read-only `peta_workspace`."""
+    norm = os.path.normcase(os.path.normpath(str(path_workspace).strip())).replace("\\", "/").rstrip("/")
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_kode_ro(
+    conn: sqlite3.Connection,
+    kode_proyek: str,
+    path_workspace: str | Path | None = None,
+) -> str:
+    """Mengikuti `peta_workspace` & `alias_proyek` secara read-only tanpa pernah menulis ke DB."""
     kode = normalisasi_kode_proyek(kode_proyek)
+    if path_workspace is not None and str(path_workspace).strip():
+        try:
+            h = _hash_path_workspace_ro(path_workspace)
+            ws_row = conn.execute(
+                "SELECT kode_proyek FROM peta_workspace WHERE path_hash = ?", (h,)
+            ).fetchone()
+            if ws_row is not None and ws_row["kode_proyek"]:
+                kode = str(ws_row["kode_proyek"])
+        except sqlite3.Error:
+            pass
     try:
         for _ in range(5):
             row = conn.execute("SELECT kode_proyek FROM alias_proyek WHERE alias = ?", (kode,)).fetchone()
@@ -247,13 +268,17 @@ def _resolve_kode_ro(conn: sqlite3.Connection, kode_proyek: str) -> str:
     return kode
 
 
-def baca_ktp_terpisah_ro(db_path: Path | None, kode_proyek: str) -> dict[str, Any] | None:
+def baca_ktp_terpisah_ro(
+    db_path: Path | None,
+    kode_proyek: str,
+    path_workspace: str | Path | None = None,
+) -> dict[str, Any] | None:
     """Membaca KTP Proyek secara read-only dan memisahkannya menjadi blok statis vs volatil."""
     if db_path is None or not db_path.is_file():
         return None
     try:
         with buka_karjimut_ro(db_path) as conn:
-            kode = _resolve_kode_ro(conn, kode_proyek)
+            kode = _resolve_kode_ro(conn, kode_proyek, path_workspace=path_workspace)
             row = conn.execute(
                 """
                 SELECT ringkasan_inti, jumlah_token, versi_ktp, waktu_update
@@ -361,6 +386,7 @@ def cari_solusi_ro(
     query: str,
     limit: int = 3,
     include_stale: bool = False,
+    path_workspace: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Pencarian cepat read-only (FTS5 BM25 + fallback LIKE + sinonim ID-EN + filter SUPERSEDED).
 
@@ -376,7 +402,7 @@ def cari_solusi_ro(
 
     try:
         with buka_karjimut_ro(db_path) as conn:
-            kode = _resolve_kode_ro(conn, kode_proyek)
+            kode = _resolve_kode_ro(conn, kode_proyek, path_workspace=path_workspace)
             superseded_map = _peta_superseded_ro(conn)
             stale_clause = "" if include_stale else "AND COALESCE(a.is_stale, 0) = 0"
 

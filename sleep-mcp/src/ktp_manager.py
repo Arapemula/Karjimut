@@ -472,6 +472,13 @@ def rollback_ktp(conn: sqlite3.Connection, kode_proyek: str) -> dict[str, Any]:
         """,
         (jumlah, kode_proyek),
     )
+    try:
+        conn.execute(
+            "UPDATE audit_drift_memori SET ktp_drift_ringkas = '', jumlah_ktp_drift = 0 WHERE kode_proyek = ?",
+            (kode_proyek,),
+        )
+    except sqlite3.Error:
+        pass
     hasil = conn.execute(
         "SELECT ringkasan_inti, ringkasan_sebelumnya, jumlah_token, versi_ktp FROM ktp_proyek WHERE kode_proyek = ?",
         (kode_proyek,),

@@ -414,7 +414,7 @@ def store_raw_observation(
     if exit_code != 0:
         _, query_seed, _, _, _ = _extract_failure_blocks(raw_clean, pad=1, budget_tokens=300)
         core_db = cari_db_karjimut(ws, explicit_path=karjimut_db_path)
-        vault_hits = cari_solusi_ro(core_db, kode, query_seed, limit=2)
+        vault_hits = cari_solusi_ro(core_db, kode, query_seed, limit=2, path_workspace=ws)
         with sidecar_conn(sidecar_db) as conn:
             dead_ends = find_matching_dead_ends(
                 conn,

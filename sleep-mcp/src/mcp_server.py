@@ -452,9 +452,10 @@ def nilai_solusi(
                 miss_baru = miss_lama + 1
                 status_teks = "GAGAL (Confidence diturunkan 📉)"
 
-            # Pertahankan penanda [AST_DRIFT] saat feedback GAGAL agar Sleep Cycle tidak menimpakan penalti dua kali
+            # Pertahankan penanda [AST_DRIFT] saat catatan manual baru ditambahkan agar Sleep Cycle
+            # tidak mengira drift belum pernah diaudit lalu memotong confidence dua kali.
             catatan_simpan = catatan_bersih
-            if catatan_bersih and (not berhasil) and "[AST_DRIFT]" in catatan_lama and "[AST_DRIFT]" not in catatan_bersih:
+            if catatan_bersih and "[AST_DRIFT]" in catatan_lama and "[AST_DRIFT]" not in catatan_bersih:
                 drift_idx = catatan_lama.find("[AST_DRIFT]")
                 drift_tail = catatan_lama[drift_idx:].strip()
                 catatan_simpan = f"{catatan_bersih} | {drift_tail}"[:400]
@@ -555,6 +556,20 @@ def _opsi_bool(val: Any, default: bool = False) -> bool:
     return default
 
 
+def _opsi_int(val: Any, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    if val is None:
+        res = default
+    elif isinstance(val, bool):
+        raise ValueError("Parameter numerik tidak boleh bernilai boolean.")
+    else:
+        res = int(val)
+    if minimum is not None and res < minimum:
+        res = minimum
+    if maximum is not None and res > maximum:
+        res = maximum
+    return res
+
+
 def _normalisasi_rel_aman(ws_resolved: Path, raw_file: str, sidecar_db: Path, resolver: Any) -> str:
     """Meresolusi path target dengan jaminan tidak keluar dari `ws_resolved` (anti path traversal)."""
     s = str(raw_file or "").replace("\x00", "").strip()
@@ -608,8 +623,13 @@ def inspeksi_konteks(
     if not _path_workspace_diizinkan(ws):
         return "[Karjimut Shield] path_workspace tidak valid atau tidak diizinkan."
 
+    if target and len(str(target)) > MAX_QUERY_CHARS:
+        return f"[Karjimut Shield] Parameter target melebihi batas aman ({MAX_QUERY_CHARS} karakter)."
+
     opsi: dict[str, Any] = {}
     if opsi_json and str(opsi_json).strip():
+        if len(str(opsi_json)) > MAX_LOG_CHARS:
+            return f"[Karjimut Shield] Parameter opsi_json melebihi batas aman ({MAX_LOG_CHARS} karakter)."
         try:
             parsed_opt = json.loads(opsi_json)
             if not isinstance(parsed_opt, dict):
@@ -664,11 +684,15 @@ def inspeksi_konteks(
         if aksi == "preflight":
             if not (target or "").strip():
                 return "[Karjimut Shield] Parameter `target` (path/nama file) wajib diisi untuk mode='preflight'."
+            # Resolusi kode proyek kanonik (termasuk disambiguasi `peta_workspace` untuk folder bernama sama)
+            with koneksi(settings.db_path) as conn:
+                with transaksi(conn):
+                    kode_kanonik = resolve_proyek(conn, kode_input, str(ws_resolved))
             res = shield["generate_preflight"](
                 ws_resolved,
                 target.strip(),
                 karjimut_db_path=settings.db_path,
-                kode_proyek=kode_input,
+                kode_proyek=kode_kanonik,
                 include_ktp=_opsi_bool(opsi.get("include_ktp"), False),
                 verbose=_opsi_bool(opsi.get("verbose"), False),
             )
@@ -686,7 +710,7 @@ def inspeksi_konteks(
                 start_line=s_ln,
                 end_line=e_ln,
                 grep=grep_opt,
-                max_lines=max(1, min(200, int(opsi.get("max_lines", 80)))),
+                max_lines=_opsi_int(opsi.get("max_lines"), 80, minimum=1, maximum=200),
             )
             return str(res["content"])
 
@@ -751,7 +775,7 @@ def inspeksi_konteks(
                         ).fetchall()
                     ]
             fp = shield["compute_env_fingerprint"](ws_resolved, rel, imported_files=deps, git_ctx=git_ctx)
-            ttl_val = max(0, min(365, int(opsi.get("ttl_days", 7))))
+            ttl_val = _opsi_int(opsi.get("ttl_days"), 7, minimum=0, maximum=365)
             with shield["sidecar_conn"](sidecar_db) as sconn:
                 de_id = shield["add_dead_end"](
                     sconn,
@@ -770,9 +794,10 @@ def inspeksi_konteks(
             de_id_raw = opsi.get("id")
             if de_id_raw is None:
                 return "[Dead-End] opsi_json wajib memuat 'id' untuk resolve."
+            de_id_int = _opsi_int(de_id_raw, 0, minimum=1)
             with shield["sidecar_conn"](sidecar_db) as sconn:
-                ok = shield["resolve_dead_end"](sconn, int(de_id_raw))
-            return f"[Dead-End #{int(de_id_raw)}] Ditandai RESOLVED." if ok else f"[Dead-End #{int(de_id_raw)}] Tidak ditemukan."
+                ok = shield["resolve_dead_end"](sconn, de_id_int)
+            return f"[Dead-End #{de_id_int}] Ditandai RESOLVED." if ok else f"[Dead-End #{de_id_int}] Tidak ditemukan."
 
         return "[Dead-End] Target tidak valid. Gunakan 'list', 'add', atau 'resolve'."
     except (FileNotFoundError, LookupError, ValueError, TypeError, OverflowError) as exc:

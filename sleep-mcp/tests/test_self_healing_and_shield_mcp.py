@@ -401,6 +401,94 @@ def checkout(amount: int) -> bool:
                 conn.execute("SELECT 1 FROM audit_drift_memori WHERE kode_proyek = 'fintech-v2'").fetchone()
             )
 
+    # 6. Regresi Round-2: multi-workspace preflight isolation, bool-as-int, DoS cap, rollback drift, CLI traversal, & nilai_solusi(True)
+    def test_round2_multi_workspace_isolation_bool_dos_rollback_and_cli_traversal(self) -> None:
+        from addons.context_shield.cli import main as shield_cli_main
+        from src.ktp_manager import rollback_ktp, terapkan_ktp_baru
+        from src.mcp_server import nilai_solusi
+
+        # 1. Dua folder berbeda dengan NAMA SAMA (`backend`) -> preflight tidak boleh salah baca KTP tenant lain!
+        ws_a = self.root / "client-a" / "backend"
+        ws_b = self.root / "client-b" / "backend"
+        ws_a.mkdir(parents=True)
+        ws_b.mkdir(parents=True)
+        (ws_a / "svc.py").write_text("def run_a():\n    return 'A'\n", encoding="utf-8")
+        (ws_b / "svc.py").write_text("def run_b():\n    return 'B'\n", encoding="utf-8")
+
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                kode_a = resolve_proyek(conn, "backend", str(ws_a))
+                kode_b = resolve_proyek(conn, "backend", str(ws_b))
+                self.assertNotEqual(kode_a, kode_b)
+                terapkan_ktp_baru(conn, kode_a, "Proyek client-a: Rahasia Alfa.", 0)
+                terapkan_ktp_baru(conn, kode_b, "Proyek client-b: Rahasia Beta.", 0)
+
+        pre_b = inspeksi_konteks(
+            mode="preflight",
+            path_workspace=str(ws_b),
+            target="svc.py",
+            kode_proyek="backend",
+            opsi_json='{"include_ktp": true}',
+        )
+        self.assertIn("Rahasia Beta", pre_b)
+        self.assertNotIn("Rahasia Alfa", pre_b)
+
+        # 2. Tolak boolean sebagai int (`{"id": true}`) & tolak opsi_json/target over-limit
+        bad_bool = inspeksi_konteks(
+            mode="dead_end", path_workspace=str(self.ws), target="resolve", opsi_json='{"id": true}'
+        )
+        self.assertIn("Karjimut Shield Error", bad_bool)
+        bad_big = inspeksi_konteks(
+            mode="stats", path_workspace=str(self.ws), opsi_json="{" + "a" * 8100 + "}"
+        )
+        self.assertIn("melebihi batas aman", bad_big)
+
+        # 3. CLI `dead-end add --file ../../etc/passwd` wajib ditolak (exit 1)
+        rc_cli = shield_cli_main(
+            [
+                "dead-end",
+                "add",
+                "--workspace",
+                str(self.ws),
+                "--file",
+                "../../etc/passwd",
+                "--error",
+                "E",
+                "--approach",
+                "A",
+                "--reason",
+                "R",
+            ]
+        )
+        self.assertEqual(rc_cli, 1)
+
+        # 4. nilai_solusi(berhasil=True, catatan=...) tidak boleh memicu re-penalti drift pada Sleep Cycle berikutnya
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                kode = resolve_proyek(conn, "fintech-app", str(self.ws))
+                terapkan_ktp_baru(conn, kode, "Proyek fintech-app: versi 1 bersih.", 0)
+                terapkan_ktp_baru(conn, kode, "Proyek fintech-app: rujuk `hilang_z.py`.", 0)
+                conn.execute(
+                    "INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, confidence) VALUES (20, ?, '#z', 'Cek `hilang_z.py`.', 0.80)",
+                    (kode,),
+                )
+            audit_drift_memori(conn, kode, str(self.ws))
+
+        nilai_solusi("fintech-app", 20, berhasil=True, catatan="Masih relevan via wrapper", path_workspace=str(self.ws))
+        with koneksi(self.db_path) as conn:
+            c_ok = float(conn.execute("SELECT confidence FROM laci_arsip WHERE id = 20").fetchone()["confidence"])
+            audit_drift_memori(conn, "fintech-app", str(self.ws))
+            c_after = float(conn.execute("SELECT confidence FROM laci_arsip WHERE id = 20").fetchone()["confidence"])
+            self.assertAlmostEqual(c_after, c_ok, places=2)
+
+            # 5. rollback_ktp membersihkan `ktp_drift_ringkas` lama dari KTP yang di-rollback
+            with transaksi(conn):
+                rollback_ktp(conn, "fintech-app")
+            dr_row = conn.execute(
+                "SELECT ktp_drift_ringkas FROM audit_drift_memori WHERE kode_proyek = 'fintech-app'"
+            ).fetchone()
+            self.assertEqual(dr_row["ktp_drift_ringkas"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

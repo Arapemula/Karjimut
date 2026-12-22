@@ -237,13 +237,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "dead-end":
         ws = Path(args.workspace).resolve()
         sidecar_db = get_sidecar_db_path(ws, args.db)
+
+        def _resolve_cli_rel(raw_f: str) -> str:
+            try:
+                return resolve_target_rel_path(ws, raw_f, sidecar_db)
+            except FileNotFoundError:
+                p = Path(raw_f)
+                if p.is_absolute():
+                    try:
+                        return p.resolve().relative_to(ws).as_posix()
+                    except ValueError as exc:
+                        raise ValueError(f"File '{raw_f}' berada di luar workspace.") from exc
+                norm = raw_f.replace("\\", "/")
+                while norm.startswith("./"):
+                    norm = norm[2:]
+                if norm.startswith("/") or ".." in norm.split("/"):
+                    raise ValueError(f"Path '{raw_f}' tidak diizinkan keluar dari workspace.")
+                return norm
+
         if args.de_cmd == "add":
             rel = ""
             if args.file:
                 try:
-                    rel = resolve_target_rel_path(ws, args.file, sidecar_db)
-                except (FileNotFoundError, ValueError):
-                    rel = args.file.replace("\\", "/").lstrip("./")
+                    rel = _resolve_cli_rel(args.file)
+                except ValueError as exc:
+                    print(f"[Context Shield Error] {exc}", file=sys.stderr)
+                    return 1
             git_ctx = get_git_context(ws)
             deps: list[str] = []
             if rel and sidecar_db.is_file():
@@ -256,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         ).fetchall()
                     ]
             fp = compute_env_fingerprint(ws, rel, imported_files=deps, git_ctx=git_ctx)
+            ttl_val = max(0, min(365, int(args.ttl_days)))
             with sidecar_conn(sidecar_db) as conn:
                 de_id = add_dead_end(
                     conn,
@@ -266,11 +286,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     env_fingerprint=fp,
                     git_branch=git_ctx["branch"],
                     commit_sha=git_ctx["head"],
-                    ttl_days=args.ttl_days,
+                    ttl_days=ttl_val,
                 )
             print(
                 f"[Dead-End #{de_id}] Tersimpan (file={rel or '*'}, branch={git_ctx['branch']}@{git_ctx['head']}, "
-                f"fp={fp}, ttl={args.ttl_days}d)."
+                f"fp={fp}, ttl={ttl_val}d)."
             )
             return 0
 
@@ -278,9 +298,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             rel_filter = args.file
             if rel_filter:
                 try:
-                    rel_filter = resolve_target_rel_path(ws, rel_filter, sidecar_db)
-                except (FileNotFoundError, ValueError):
-                    rel_filter = rel_filter.replace("\\", "/").lstrip("./")
+                    rel_filter = _resolve_cli_rel(rel_filter)
+                except ValueError as exc:
+                    print(f"[Context Shield Error] {exc}", file=sys.stderr)
+                    return 1
             with sidecar_conn(sidecar_db) as conn:
                 items = list_dead_ends(conn, target_path=rel_filter, git_branch=args.branch, include_all=args.all)
             if not items:

@@ -418,7 +418,7 @@ def generate_preflight(
     kode = normalisasi_kode_proyek(kode_proyek or ws.name)
     core_db = cari_db_karjimut(ws, explicit_path=karjimut_db_path)
 
-    ktp_info = baca_ktp_terpisah_ro(core_db, kode) if include_ktp else None
+    ktp_info = baca_ktp_terpisah_ro(core_db, kode, path_workspace=ws) if include_ktp else None
     ktp_static, ktp_volatile = format_cache_friendly_ktp(ktp_info)
 
     stem = Path(rel_path).stem
@@ -428,7 +428,7 @@ def generate_preflight(
         if not s["name"].split(".")[-1].startswith("_")
     ][:6]
     landmine_query = " ".join([stem, stem.replace("_", "-"), *top_pub_syms])
-    landmines = cari_solusi_ro(core_db, kode, landmine_query, limit=max_landmines)
+    landmines = cari_solusi_ro(core_db, kode, landmine_query, limit=max_landmines, path_workspace=ws)
 
     # Evaluasi branch + env_fingerprint (diperluas ke impor langsung & manifest) untuk Dead-End Guard
     current_fp = compute_env_fingerprint(ws, rel_path, imported_files=deps, git_ctx=git_ctx)
