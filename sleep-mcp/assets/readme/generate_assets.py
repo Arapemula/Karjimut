@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import math
 import random
+from collections import deque
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from PIL import Image
+
 OUT = Path(__file__).resolve().parent
+LOGO_PATH = OUT.parent / "karjimut_logo.png"
 FONT_UI = "Inter, 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif"
 FONT_MONO = "'JetBrains Mono', 'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace"
 
@@ -26,12 +32,59 @@ def moon_mask(cx: float, cy: float, r: float, uid: str) -> str:
     )
 
 
+def logo_data_uri(size: int = 220) -> str:
+    """Ambil maskot tanpa kotak abu-abu luar (flood-fill berhenti di tepi stiker putih)."""
+    img = Image.open(LOGO_PATH).convert("RGBA")
+    w, h = img.size
+    px = img.load()
+    seen = [[False] * w for _ in range(h)]
+    q: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if not seen[y][x]:
+                seen[y][x] = True
+                q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if not seen[y][x]:
+                seen[y][x] = True
+                q.append((x, y))
+    while q:
+        x, y = q.popleft()
+        r, g, b, a = px[x, y]
+        if a == 0 or (r < 70 and g < 70 and b < 70):
+            px[x, y] = (0, 0, 0, 0)
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if 0 <= nx < w and 0 <= ny < h and not seen[ny][nx]:
+                    seen[ny][nx] = True
+                    q.append((nx, ny))
+    # Haluskan 1 piksel tepi luar abu-abu terang menuju garis putih stiker
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            r, g, b, a = px[x, y]
+            if a > 0 and max(r, g, b) < 200:
+                if any(px[nx, ny][3] == 0 for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))):
+                    lum = (r + g + b) / 3
+                    new_a = int(max(0, min(255, (lum - 50) / 140 * 255)))
+                    px[x, y] = (255, 255, 255, new_a) if new_a > 0 else (0, 0, 0, 0)
+    bbox = img.getbbox()
+    if bbox:
+        img = img.crop(bbox)
+    img.thumbnail((size, size), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.paste(img, ((size - img.width) // 2, (size - img.height) // 2), img)
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def hero() -> None:
+    logo_uri = logo_data_uri(220)
     rnd = random.Random(7)
     stars = []
     for i in range(46):
         x, y = rnd.uniform(20, 1260), rnd.uniform(16, 300)
-        if (430 < x < 850 and 40 < y < 135) or (200 < x < 1080 and 135 <= y < 315):
+        if (320 < x < 960 and 30 < y < 225) or (200 < x < 1080 and 220 <= y < 325):
             continue
         r = rnd.choice([1, 1.2, 1.6, 2])
         d = rnd.uniform(0, 4)
@@ -51,22 +104,23 @@ def hero() -> None:
         x = x0 + i * (pw + gap)
         pill_svg += (
             f'<g class="bob" style="animation-delay:{0.4 * i:.2f}s">'
-            f'<rect x="{x:.0f}" y="338" width="{pw}" height="62" rx="31" fill="#0c1431" stroke="{col}" stroke-opacity="0.6" stroke-width="1.5"/>'
-            f'<text x="{x + pw / 2:.0f}" y="377" text-anchor="middle" font-family="{FONT_UI}" font-size="16" fill="#cbd5e1">'
+            f'<rect x="{x:.0f}" y="344" width="{pw}" height="62" rx="31" fill="#0c1431" stroke="{col}" stroke-opacity="0.6" stroke-width="1.5"/>'
+            f'<text x="{x + pw / 2:.0f}" y="383" text-anchor="middle" font-family="{FONT_UI}" font-size="16" fill="#cbd5e1">'
             f'<tspan font-size="25" font-weight="800" fill="{col}">{escape(big)}</tspan><tspan dx="10">{escape(small)}</tspan></text>'
             f"</g>"
         )
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="440" viewBox="0 0 1280 440" role="img" aria-label="Karjimut: long-term memory for AI coding assistants">
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="446" viewBox="0 0 1280 446" role="img" aria-label="Karjimut: long-term memory for AI coding assistants">
 <title>Karjimut — your AI coding assistant finally remembers</title>
 <defs>
   <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#050813"/><stop offset="0.55" stop-color="#0b1330"/><stop offset="1" stop-color="#16225a"/></linearGradient>
   <linearGradient id="ttl" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9fc0ff"/><stop offset="0.5" stop-color="#c4adff"/><stop offset="1" stop-color="#6ff3dc"/></linearGradient>
   <linearGradient id="moonfill" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff7d6"/><stop offset="1" stop-color="#ffd98a"/></linearGradient>
-  <radialGradient id="moonglow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffe6a8" stop-opacity="0.32"/><stop offset="0.55" stop-color="#ffd98a" stop-opacity="0.08"/><stop offset="1" stop-color="#ffd98a" stop-opacity="0"/></radialGradient>
+  <radialGradient id="moonglow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffe6a8" stop-opacity="0.34"/><stop offset="0.55" stop-color="#ffd98a" stop-opacity="0.09"/><stop offset="1" stop-color="#ffd98a" stop-opacity="0"/></radialGradient>
+  <radialGradient id="logoglow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="{INDIGO}" stop-opacity="0.45"/><stop offset="0.55" stop-color="{VIOLET}" stop-opacity="0.16"/><stop offset="1" stop-color="{VIOLET}" stop-opacity="0"/></radialGradient>
   <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="{INDIGO}" stop-opacity="0.5"/><stop offset="1" stop-color="{INDIGO}" stop-opacity="0"/></radialGradient>
   <radialGradient id="glow2" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="{VIOLET}" stop-opacity="0.35"/><stop offset="1" stop-color="{VIOLET}" stop-opacity="0"/></radialGradient>
   <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#fff" stroke-opacity="0.035"/></pattern>
-  {moon_mask(640, 82, 34, "mk")}
+  {moon_mask(886, 84, 24, "mk")}
 </defs>
 <style>
   .tw{{animation:tw 3s ease-in-out infinite}}
@@ -76,16 +130,18 @@ def hero() -> None:
   .bob{{animation:bob 4.2s ease-in-out infinite}}
   @keyframes bob{{0%,100%{{transform:translateY(0)}}50%{{transform:translateY(-3px)}}}}
 </style>
-<rect width="1280" height="440" rx="26" fill="url(#bg)"/>
-<rect width="1280" height="440" rx="26" fill="url(#grid)"/>
-<ellipse class="pulse" cx="640" cy="40" rx="420" ry="210" fill="url(#glow)"/>
+<rect width="1280" height="446" rx="26" fill="url(#bg)"/>
+<rect width="1280" height="446" rx="26" fill="url(#grid)"/>
+<ellipse class="pulse" cx="640" cy="40" rx="440" ry="215" fill="url(#glow)"/>
 <ellipse cx="1130" cy="400" rx="330" ry="170" fill="url(#glow2)"/>
 {''.join(stars)}
-<circle cx="640" cy="82" r="92" fill="url(#moonglow)" class="pulse"/>
-<circle cx="640" cy="82" r="34" fill="url(#moonfill)" mask="url(#mk)"/>
-<text x="640" y="206" text-anchor="middle" font-family="{FONT_UI}" font-size="96" font-weight="800" letter-spacing="-2" fill="url(#ttl)">Karjimut</text>
-<text x="640" y="252" text-anchor="middle" font-family="{FONT_UI}" font-size="25" fill="#94a3b8">Your AI coding assistant forgets everything the moment a chat ends.</text>
-<text x="640" y="294" text-anchor="middle" font-family="{FONT_UI}" font-size="29" font-weight="700" fill="#ffffff">Karjimut gives it a memory — and shrinks your token bill.</text>
+<circle cx="430" cy="138" r="102" fill="url(#logoglow)" class="pulse"/>
+<image href="{logo_uri}" x="356" y="64" width="148" height="148" preserveAspectRatio="xMidYMid meet"/>
+<circle cx="886" cy="84" r="64" fill="url(#moonglow)" class="pulse"/>
+<circle cx="886" cy="84" r="24" fill="url(#moonfill)" mask="url(#mk)"/>
+<text x="530" y="176" font-family="{FONT_UI}" font-size="96" font-weight="800" letter-spacing="-2" fill="url(#ttl)">Karjimut</text>
+<text x="640" y="256" text-anchor="middle" font-family="{FONT_UI}" font-size="25" fill="#94a3b8">Your AI coding assistant forgets everything the moment a chat ends.</text>
+<text x="640" y="298" text-anchor="middle" font-family="{FONT_UI}" font-size="29" font-weight="700" fill="#ffffff">Karjimut gives it a memory — and shrinks your token bill.</text>
 {pill_svg}
 </svg>
 """
