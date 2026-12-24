@@ -30,7 +30,7 @@
 </div>
 
 > [!TIP]
-> **New in v2.1.0:** Now includes **Context Shield** (smart code maps before edits + clutter-free error highlights) and **Self-Healing Memory** (automatically checks old notes against live code so outdated advice never leaks into your chat).
+> **New in v2.2.0:** Brain-inspired memory upgrades — proven fixes stay sharp longer (**adaptive recall decay**), solutions clearly show **Verified vs. Inferred** proof status, hard-won fixes rise to the top, and `karjimut map --open` exports a 100% offline interactive memory map. Also includes **Context Shield** and **Self-Healing Memory**.
 
 ---
 
@@ -173,6 +173,7 @@ Want a visual dashboard to see what your AI remembers, edit rules in plain Engli
 ```bash
 karjimut                             # Open Desktop Control Center
 karjimut setup                       # Connect all supported AI editors
+karjimut map --open                  # Export & open interactive offline memory map
 karjimut shield index                # Build/refresh your workspace code map
 karjimut shield preflight <file>     # Preview smart map & affected files
 karjimut shield exec -- <command>    # Run commands with clutter-free output

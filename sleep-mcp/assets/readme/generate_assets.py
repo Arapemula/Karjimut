@@ -152,7 +152,7 @@ def terminal() -> None:
     # Semua baris tampil penuh sejak t=0 agar aman di GitHub Camo, Safari, & screenshot statis.
     rows = [
         (106, "cmd", "pip install karjimut", None),
-        (140, "ok", "Successfully installed karjimut-2.1.0", None),
+        (140, "ok", "Successfully installed karjimut-2.2.0", None),
         (188, "cmd", "karjimut setup", None),
         (228, "tool", "Cursor", "connected"),
         (262, "tool", "Claude Code / Desktop", "connected"),
@@ -210,7 +210,7 @@ def terminal() -> None:
 <text x="490" y="41" text-anchor="middle" font-family="{FONT_UI}" font-size="14" fill="#94a3b8">~/my-project — 30 seconds to a smarter AI</text>
 <rect x="838" y="24" width="102" height="24" rx="12" fill="#0b2a23" stroke="{GREEN}" stroke-opacity="0.5"/>
 <circle class="dot" cx="854" cy="36" r="4" fill="{GREEN}"/>
-<text x="896" y="40" text-anchor="middle" font-family="{FONT_MONO}" font-size="12" font-weight="600" fill="{GREEN}">v2.1.0</text>
+<text x="896" y="40" text-anchor="middle" font-family="{FONT_MONO}" font-size="12" font-weight="600" fill="{GREEN}">v2.2.0</text>
 {''.join(body)}
 <text x="64" y="456" font-family="{FONT_MONO}" font-size="19" font-weight="600" fill="{GREEN}">$</text>
 <rect class="cur" x="90" y="440" width="11" height="20" rx="2" fill="{INDIGO}"/>
