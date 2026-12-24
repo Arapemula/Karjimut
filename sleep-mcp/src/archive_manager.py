@@ -87,6 +87,45 @@ _MAX_TEAM_KTP_CHARS = 8000
 _MAX_TEAM_SOLUSI_COUNT = 200
 _MAX_TEAM_SOLUSI_CHARS = 1500
 
+PROVENANCE_VERIFIED = "VERIFIED"
+PROVENANCE_INFERRED = "INFERRED"
+
+
+def normalisasi_provenance(nilai: Any, hit_count: int = 0) -> str:
+    """Menentukan status asal bukti solusi secara objektif (`VERIFIED` vs `INFERRED`).
+
+    Nilai eksplisit `'VERIFIED'` atau `'INFERRED'` selalu dihormati (termasuk saat
+    `nilai_solusi(berhasil=False)` menurunkan status solusi yang sebelumnya terverifikasi).
+    Fallback berbasis `hit_count >= 1` hanya dipakai bila nilai asal kosong/NULL.
+    """
+    raw = str(nilai or "").strip().upper()
+    if raw in (PROVENANCE_VERIFIED, PROVENANCE_INFERRED):
+        return raw
+    return PROVENANCE_VERIFIED if int(hit_count or 0) >= 1 else PROVENANCE_INFERRED
+
+
+def normalisasi_salience(nilai: Any, default: float = 1.0) -> float:
+    """Menjaga skor salience dalam rentang aman [0.5, 2.0]."""
+    try:
+        val = float(default if nilai is None else nilai)
+    except (TypeError, ValueError):
+        val = default
+    if math.isnan(val) or math.isinf(val):
+        val = default
+    return round(max(0.5, min(2.0, val)), 2)
+
+
+def hitung_stabilitas_ebbinghaus(hit_count: int, salience: float = 1.0) -> float:
+    """Faktor pengali stabilitas kurva lupa Ebbinghaus (1.0 - 4.0).
+
+    Solusi yang sering terbukti berhasil (`hit_count` tinggi) dan/atau ber-`salience` tinggi
+    memiliki waktu paruh dan ambang peluruhan jauh lebih panjang dibanding catatan sekali lewat.
+    """
+    hits = max(0, int(hit_count or 0))
+    sal = normalisasi_salience(salience)
+    stab = 1.0 + 0.6 * math.log2(1 + hits) + max(0.0, sal - 1.0)
+    return round(min(4.0, max(1.0, stab)), 3)
+
 
 def gabung_solusi_paten(solusi_lama: str, solusi_baru: str) -> str:
     """Menggabungkan solusi lama dan solusi baru secara non-destruktif (maks. 2-3 kalimat)."""
@@ -119,37 +158,228 @@ def terapkan_memory_decay(
     faktor_decay: float = 0.98,
     interval_decay_hari: int = 7,
 ) -> int:
-    """Meluruhkan confidence solusi yang tidak pernah diakses/digunakan berbasis waktu kalender.
+    """Meluruhkan confidence solusi adaptif berbasis Kurva Lupa Ebbinghaus & Salience.
 
-    Peluruhan hanya terjadi apabila solusi sudah tidak diakses selama >= ``hari_threshold`` hari
-    (dihitung dari ``COALESCE(last_hit, waktu_dibuat)``) DAN belum pernah mengalami decay dalam
-    ``interval_decay_hari`` terakhir, sehingga frekuensi pemicuan Sleep Cycle harian tidak
-    mempercepat peluruhan secara artifisial.
+    * Catatan baru (`hit_count=0`, `salience=1.0`) meluruh normal setelah ``hari_threshold`` hari
+      dengan jeda ``interval_decay_hari`` hari dan faktor ``faktor_decay``.
+    * Catatan yang sering berhasil (`hit_count >= 1`) atau ber-`salience` tinggi memiliki
+      faktor stabilitas lebih besar sehingga ambang waktu, jeda, dan laju peluruhannya melambat.
     """
     try:
-        cur = conn.execute(
-            """
-            UPDATE laci_arsip
-            SET confidence = MAX(0.2, ROUND(confidence * ?, 2)),
-                is_stale = CASE WHEN ROUND(confidence * ?, 2) < 0.35 THEN 1 ELSE 0 END,
-                last_decay = CURRENT_TIMESTAMP
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(laci_arsip)").fetchall()}
+        sal_expr = "COALESCE(salience, 1.0)" if "salience" in cols else "1.0"
+        rows = conn.execute(
+            f"""
+            SELECT id,
+                   COALESCE(confidence, 0.7) AS confidence,
+                   COALESCE(hit_count, 0) AS hit_count,
+                   {sal_expr} AS salience,
+                   (julianday('now') - julianday(COALESCE(NULLIF(TRIM(last_hit), ''), waktu_dibuat))) AS usia_hari,
+                   CASE
+                       WHEN NULLIF(TRIM(last_decay), '') IS NULL THEN NULL
+                       ELSE (julianday('now') - julianday(NULLIF(TRIM(last_decay), '')))
+                   END AS jeda_decay_hari
+            FROM laci_arsip
             WHERE kode_proyek = ?
-              AND COALESCE(last_hit, waktu_dibuat) <= datetime('now', ?)
-              AND (last_decay IS NULL OR last_decay <= datetime('now', ?))
-              AND confidence > 0.25
+              AND COALESCE(confidence, 0.7) > 0.25
             """,
-            (
-                faktor_decay,
-                faktor_decay,
-                kode_proyek,
-                f"-{int(hari_threshold)} days",
-                f"-{int(interval_decay_hari)} days",
-            ),
-        )
-        return cur.rowcount or 0
+            (kode_proyek,),
+        ).fetchall()
+
+        base_threshold = max(0.0, float(hari_threshold))
+        base_interval = max(0.0, float(interval_decay_hari))
+        faktor_raw = float(faktor_decay)
+        if math.isnan(faktor_raw) or math.isinf(faktor_raw):
+            return 0
+        base_drop = max(0.0, min(0.95, 1.0 - faktor_raw))
+        if base_drop <= 0.0:
+            return 0
+        decayed = 0
+
+        for r in rows:
+            usia = r["usia_hari"]
+            if usia is None:
+                continue
+            stab = hitung_stabilitas_ebbinghaus(int(r["hit_count"] or 0), float(r["salience"] or 1.0))
+            if float(usia) < base_threshold * stab:
+                continue
+            jeda = r["jeda_decay_hari"]
+            if jeda is not None and float(jeda) < base_interval * stab:
+                continue
+
+            conf_lama = float(r["confidence"])
+            faktor_eff = max(0.05, min(1.0, 1.0 - (base_drop / stab)))
+            conf_baru = max(0.2, round(conf_lama * faktor_eff, 2))
+            # Cegah rounding trap (mis. round(0.45 * 0.990, 2) == 0.45) agar memori idle bertahun-tahun
+            # tetap bisa meluruh 0.01 setelah melewati ambang & interval Ebbinghaus yang diperpanjang.
+            if conf_baru >= conf_lama and conf_lama > 0.2:
+                conf_baru = max(0.2, round(conf_lama - 0.01, 2))
+            if conf_baru >= conf_lama:
+                continue
+            is_stale_baru = 1 if conf_baru < 0.35 else 0
+            conn.execute(
+                """
+                UPDATE laci_arsip
+                SET confidence = ?,
+                    is_stale = ?,
+                    last_decay = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (conf_baru, is_stale_baru, int(r["id"])),
+            )
+            decayed += 1
+        return decayed
     except sqlite3.Error as exc:
         logger.debug("Memory decay dilewati: %s", exc)
         return 0
+
+
+def sinkron_salience_pagerank(
+    conn: sqlite3.Connection,
+    kode_proyek: str,
+    path_workspace: str | None = None,
+) -> int:
+    """Memperkuat `salience` solusi secara deterministik dari sinyal pain (`miss_count`/supersede)
+    dan sentralitas PageRank pada sidecar Context Shield (strict `?mode=ro`, berjalan di luar transaksi)."""
+    kode = normalisasi_kode_proyek(kode_proyek)
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(laci_arsip)").fetchall()}
+    if "salience" not in cols:
+        return 0
+
+    ws_raw = path_workspace
+    if not ws_raw:
+        try:
+            row_ws = conn.execute(
+                "SELECT path_workspace FROM peta_workspace WHERE kode_proyek = ? ORDER BY waktu_dibuat DESC LIMIT 1",
+                (kode,),
+            ).fetchone()
+            if row_ws:
+                ws_raw = str(row_ws["path_workspace"])
+        except sqlite3.Error:
+            ws_raw = None
+
+    # 1. Baca PageRank dari sidecar DB secara strictly read-only (?mode=ro) di luar transaksi inti
+    rank_by_path: dict[str, tuple[float, int]] = {}
+    rank_by_base: dict[str, list[tuple[float, int]]] = {}
+    max_pr = 0.0
+    if ws_raw:
+        ws = Path(str(ws_raw).strip())
+        sidecar_db = ws / ".karjimut" / "workspace_index.db"
+        if _path_workspace_diizinkan(ws) and sidecar_db.is_file() and not sidecar_db.is_symlink():
+            try:
+                uri = f"{sidecar_db.resolve().as_uri()}?mode=ro"
+                sconn = sqlite3.connect(uri, uri=True, timeout=2.0, check_same_thread=False)
+                sconn.row_factory = sqlite3.Row
+                try:
+                    sconn.execute("PRAGMA query_only=ON;")
+                    ada_fr = sconn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ranks'"
+                    ).fetchone()
+                    if ada_fr:
+                        for fr in sconn.execute(
+                            "SELECT rel_path, pagerank, in_degree FROM file_ranks"
+                        ).fetchall():
+                            rel = str(fr["rel_path"]).replace("\\", "/").lstrip("./").lower()
+                            pr = float(fr["pagerank"] or 0.0)
+                            indeg = int(fr["in_degree"] or 0)
+                            rank_by_path[rel] = (pr, indeg)
+                            rank_by_base.setdefault(Path(rel).name, []).append((pr, indeg))
+                            if pr > max_pr:
+                                max_pr = pr
+                finally:
+                    sconn.close()
+            except sqlite3.Error as exc:
+                logger.debug("Baca PageRank sidecar dilewati: %s", exc)
+
+    # 2. Ambil daftar solusi aktif + penanda apakah pernah menggantikan solusi gagal (SUPERSEDED)
+    prov_expr = "provenance" if "provenance" in cols else "NULL AS provenance"
+    rows = conn.execute(
+        f"""
+        SELECT id, tag_masalah, solusi_paten,
+               COALESCE(hit_count, 0) AS hit_count,
+               COALESCE(miss_count, 0) AS miss_count,
+               COALESCE(salience, 1.0) AS salience,
+               {prov_expr}
+        FROM laci_arsip
+        WHERE kode_proyek = ? AND COALESCE(is_stale, 0) = 0
+        """,
+        (kode,),
+    ).fetchall()
+    if not rows:
+        return 0
+
+    superseded_sources: set[int] = set()
+    try:
+        for rr in conn.execute(
+            """
+            SELECT DISTINCT r.source_id
+            FROM relasi_solusi r
+            JOIN laci_arsip a ON a.id = r.source_id
+            WHERE a.kode_proyek = ? AND r.relasi = 'SUPERSEDED'
+            """,
+            (kode,),
+        ).fetchall():
+            superseded_sources.add(int(rr["source_id"]))
+    except sqlite3.Error:
+        pass
+
+    ekstrak_refs = None
+    if rank_by_path:
+        from .self_healing import ekstrak_referensi_kode as ekstrak_refs
+
+    updates: list[tuple[float, int]] = []
+    for r in rows:
+        sid = int(r["id"])
+        hits = int(r["hit_count"] or 0)
+        misses = int(r["miss_count"] or 0)
+        sal_lama = normalisasi_salience(r["salience"])
+        prov = normalisasi_provenance(r["provenance"], hits)
+
+        pain_bonus = 0.0
+        # Hanya beri pain bonus pada solusi yang TERBUKTI berhasil (bukan solusi gagal kronis)
+        if misses >= 1 and hits >= 1 and hits >= misses and prov == PROVENANCE_VERIFIED:
+            pain_bonus += min(0.45, 0.15 * misses)
+        if sid in superseded_sources:
+            pain_bonus = max(pain_bonus, 0.25)
+
+        pr_bonus = 0.0
+        if ekstrak_refs is not None and max_pr > 0.0:
+            file_refs, _ = ekstrak_refs(f"{r['tag_masalah']} {r['solusi_paten']}")
+            best_pr = 0.0
+            best_indeg = 0
+            for fref in file_refs:
+                low = fref.lower()
+                matched: list[tuple[float, int]] = []
+                if low in rank_by_path:
+                    matched.append(rank_by_path[low])
+                else:
+                    suffix_hits = [val for rp, val in rank_by_path.items() if f"/{rp}".endswith(f"/{low}")]
+                    if suffix_hits:
+                        matched.extend(suffix_hits)
+                    else:
+                        base_hits = rank_by_base.get(Path(low).name, [])
+                        if len(base_hits) == 1:
+                            matched.extend(base_hits)
+                for pr_val, indeg_val in matched:
+                    if pr_val > best_pr:
+                        best_pr = pr_val
+                    if indeg_val > best_indeg:
+                        best_indeg = indeg_val
+            # Wajib ada minimal 1 pemanggil (in_degree >= 1) agar file daun pada repo tanpa import tidak ikut dapat bonus
+            if best_indeg >= 2 or (best_indeg >= 1 and best_pr >= 0.6 * max_pr and best_pr > 0.0):
+                pr_bonus = min(0.35, round(0.35 * (best_pr / max_pr), 2))
+
+        sal_target = normalisasi_salience(max(sal_lama, 1.0 + pain_bonus + pr_bonus))
+        if sal_target > sal_lama:
+            updates.append((sal_target, sid))
+
+    if not updates:
+        return 0
+
+    with _transaksi_jika_perlu(conn):
+        for sal_baru, sid in updates:
+            conn.execute("UPDATE laci_arsip SET salience = ? WHERE id = ?", (sal_baru, sid))
+    return len(updates)
 
 
 def kompaksi_antrean_lama(
@@ -257,13 +487,16 @@ def simpan_arsip_deduplikasi(
         tags_lama = normalisasi_tag(row_usang["tag_masalah"])
         gabungan = (tags_baru + [t for t in tags_lama if t not in tags_baru])[:MAX_TAG_PER_ARSIP]
         tag_final = ", ".join(gabungan)
+        old_sal = normalisasi_salience(row_usang["salience"] if "salience" in row_usang.keys() else 1.0)
+        sal_baru = normalisasi_salience(max(1.25, old_sal))
+        prov_baru = normalisasi_provenance(item.get("provenance"), 0)
         conn.execute("UPDATE laci_arsip SET is_stale = 1 WHERE id = ?", (old_id,))
         cur = conn.execute(
             """
-            INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, is_stale)
-            VALUES (?, ?, ?, 0.75, 0)
+            INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, is_stale, provenance, salience)
+            VALUES (?, ?, ?, 0.75, 0, ?, ?)
             """,
-            (kode_proyek, tag_final, solusi),
+            (kode_proyek, tag_final, solusi, prov_baru, sal_baru),
         )
         new_id = int(cur.lastrowid)
         if sync_vektor:
@@ -328,7 +561,8 @@ def simpan_arsip_deduplikasi(
             """
             SELECT id, tag_masalah, solusi_paten,
                    COALESCE(confidence, 0.7) AS confidence,
-                   COALESCE(is_stale, 0) AS is_stale
+                   COALESCE(is_stale, 0) AS is_stale,
+                   COALESCE(salience, 1.0) AS salience
             FROM laci_arsip WHERE id = ? AND kode_proyek = ?
             """,
             (int(target), kode_proyek),
@@ -346,7 +580,8 @@ def simpan_arsip_deduplikasi(
         """
         SELECT id, tag_masalah, solusi_paten,
                COALESCE(confidence, 0.7) AS confidence,
-               COALESCE(is_stale, 0) AS is_stale
+               COALESCE(is_stale, 0) AS is_stale,
+               COALESCE(salience, 1.0) AS salience
         FROM laci_arsip WHERE kode_proyek = ?
         """,
         (kode_proyek,),
@@ -371,9 +606,14 @@ def simpan_arsip_deduplikasi(
         conf_awal = max(0.1, min(1.0, round(float(item.get("confidence") or 0.7), 2)))
     except (TypeError, ValueError):
         conf_awal = 0.7
+    prov_awal = normalisasi_provenance(item.get("provenance"), 0)
+    sal_awal = normalisasi_salience(item.get("salience", 1.0))
     cur = conn.execute(
-        "INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence) VALUES (?, ?, ?, ?)",
-        (kode_proyek, ", ".join(tags_baru), solusi, conf_awal),
+        """
+        INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, provenance, salience)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (kode_proyek, ", ".join(tags_baru), solusi, conf_awal, prov_awal, sal_awal),
     )
     new_id = int(cur.lastrowid)
     if sync_vektor:
@@ -1062,12 +1302,22 @@ def impor_memori_tim(
                     continue
                 if not layak_masuk_laci_arsip(sol_str, tag_str):
                     continue
+                try:
+                    conf_tim = float(item.get("confidence", 0.7))
+                except (TypeError, ValueError):
+                    conf_tim = 0.7
+                prov_tim = (
+                    PROVENANCE_VERIFIED
+                    if (hasil["security_status"] == "VERIFIED" and conf_tim >= 0.85)
+                    else PROVENANCE_INFERRED
+                )
                 kandidat_arsip.append(
                     {
                         "id_arsip_target": None,
                         "tag_masalah": tag_str,
                         "solusi_paten": sol_str,
                         "confidence": item.get("confidence", 0.7),
+                        "provenance": prov_tim,
                     }
                 )
 

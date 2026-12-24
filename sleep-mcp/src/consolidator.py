@@ -24,10 +24,12 @@ from .archive_manager import (
     ekspor_memori_tim,
     gabung_solusi_paten,
     hitung_signature_tim,
+    hitung_stabilitas_ebbinghaus,
     impor_memori_tim,
     kompaksi_antrean_lama,
     perbarui_log_pembelajaran,
     simpan_arsip_deduplikasi,
+    sinkron_salience_pagerank,
     terapkan_memory_decay,
     validasi_skema_team_memory,
     verifikasi_signature_tim,
@@ -325,6 +327,10 @@ def jalankan_sleep_cycle(
                     hasil.drift_audit = audit_drift_memori(conn, kode)
                 except Exception as exc_sh:
                     logger.debug("[%s] Self-Healing AST audit dilewati: %s", kode, exc_sh)
+            try:
+                sinkron_salience_pagerank(conn, kode)
+            except Exception as exc_sal:
+                logger.debug("[%s] Sinkronisasi salience PageRank dilewati: %s", kode, exc_sal)
             ekspor_memori_tim(conn, kode)
             hasil.status = "SUCCESS"
             drift_note = ""
@@ -415,6 +421,7 @@ __all__ = [
     "gabung_aturan",
     "gabung_solusi_paten",
     "hitung_signature_tim",
+    "hitung_stabilitas_ebbinghaus",
     "identitas_bermakna",
     "impor_memori_tim",
     "jaccard_similarity",
@@ -431,6 +438,7 @@ __all__ = [
     "rollback_ktp",
     "sanitasi_pesan_error",
     "simpan_arsip_deduplikasi",
+    "sinkron_salience_pagerank",
     "susun_ktp_terbatas",
     "susun_user_prompt",
     "sweep_stale_locks",

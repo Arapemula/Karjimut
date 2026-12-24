@@ -86,6 +86,8 @@ DDL_TABEL: tuple[str, ...] = (
         is_stale INTEGER NOT NULL DEFAULT 0,
         embedding_backend TEXT NULL,
         catatan_evaluasi TEXT NULL,
+        provenance TEXT NOT NULL DEFAULT 'INFERRED',
+        salience REAL NOT NULL DEFAULT 1.0,
         waktu_dibuat TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """,
@@ -363,6 +365,20 @@ def _migrasi_skema_v2(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE laci_arsip ADD COLUMN embedding_backend TEXT NULL;")
         if cols and "catatan_evaluasi" not in cols:
             conn.execute("ALTER TABLE laci_arsip ADD COLUMN catatan_evaluasi TEXT NULL;")
+        if cols and "provenance" not in cols:
+            conn.execute("ALTER TABLE laci_arsip ADD COLUMN provenance TEXT NOT NULL DEFAULT 'INFERRED';")
+            conn.execute(
+                """
+                UPDATE laci_arsip
+                SET provenance = 'VERIFIED'
+                WHERE COALESCE(hit_count, 0) >= 1
+                  AND COALESCE(is_stale, 0) = 0
+                  AND COALESCE(confidence, 0.7) >= 0.50
+                  AND COALESCE(hit_count, 0) >= COALESCE(miss_count, 0);
+                """
+            )
+        if cols and "salience" not in cols:
+            conn.execute("ALTER TABLE laci_arsip ADD COLUMN salience REAL NOT NULL DEFAULT 1.0;")
     except Exception as exc:
         logger.warning("Gagal migrasi kolom laci_arsip: %s", exc)
 

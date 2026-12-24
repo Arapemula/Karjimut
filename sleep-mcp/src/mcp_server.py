@@ -22,7 +22,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .archive_manager import _path_workspace_diizinkan
+from .archive_manager import _path_workspace_diizinkan, normalisasi_salience
 
 from .config import (
     AKTIVITAS_READ_KTP,
@@ -369,13 +369,20 @@ def cari_laci_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | No
                     info_parts.append(f"RRF: {item['skor_rrf']}")
                 conf_val = item.get("confidence", 0.7)
                 info_parts.append(f"Conf: {conf_val}")
+                sal_val = normalisasi_salience(item.get("salience"), 1.0)
+                if sal_val >= 1.25:
+                    info_parts.append(f"Sal: {sal_val:.2f}")
+                prov_label = str(
+                    item.get("provenance")
+                    or ("VERIFIED" if int(item.get("hit_count") or 0) >= 1 else "INFERRED")
+                ).upper()
                 skor_info = f" | {', '.join(info_parts)}" if info_parts else ""
                 cat_ev = str(item.get("catatan_evaluasi") or "")
                 baris_drift = ""
                 if "[AST_DRIFT]" in cat_ev or "[AST_MOVED]" in cat_ev:
                     baris_drift = f"\n   Peringatan: {cat_ev}"
                 baris_hasil.append(
-                    f"{idx}. [ID #{item['id']} | {item['tag_masalah']}{skor_info}]\n"
+                    f"{idx}. [ID #{item['id']} | {prov_label} | {item['tag_masalah']}{skor_info}]\n"
                     f"   Solusi: {item['solusi_paten']}{baris_drift}"
                 )
             respons = "\n".join(baris_hasil)
@@ -418,6 +425,15 @@ def nilai_solusi(
     except ValueError as exc:
         return f"[Karjimut Feedback] Parameter kode_proyek tidak valid: {exc}"
 
+    if isinstance(id_solusi, bool):
+        return "[Karjimut Feedback] Parameter id_solusi tidak valid (tidak boleh boolean)."
+    try:
+        solusi_id_int = int(id_solusi)
+    except (TypeError, ValueError):
+        return f"[Karjimut Feedback] Parameter id_solusi tidak valid: {id_solusi}"
+    if solusi_id_int <= 0:
+        return f"[Karjimut Feedback] Parameter id_solusi harus bilangan bulat positif: {solusi_id_int}"
+
     catatan_bersih = ""
     if catatan is not None and str(catatan).strip():
         catatan_bersih = normalisasi_spasi(
@@ -429,27 +445,42 @@ def nilai_solusi(
             kode = resolve_proyek(conn, kode_proyek, path_workspace)
             row = conn.execute(
                 "SELECT id, tag_masalah, solusi_paten, confidence, hit_count, miss_count, "
-                "COALESCE(catatan_evaluasi, '') AS catatan_evaluasi "
+                "COALESCE(catatan_evaluasi, '') AS catatan_evaluasi, "
+                "COALESCE(provenance, 'INFERRED') AS provenance, "
+                "COALESCE(salience, 1.0) AS salience "
                 "FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
-                (int(id_solusi), kode),
+                (solusi_id_int, kode),
             ).fetchone()
             if row is None:
-                return f"[Karjimut Feedback] Solusi #{id_solusi} tidak ditemukan pada proyek '{kode}'."
+                return f"[Karjimut Feedback] Solusi #{solusi_id_int} tidak ditemukan pada proyek '{kode}'."
 
             conf_lama = float(row["confidence"] if row["confidence"] is not None else 0.7)
             hit_lama = int(row["hit_count"] or 0)
             miss_lama = int(row["miss_count"] or 0)
             catatan_lama = str(row["catatan_evaluasi"] or "")
+            prov_lama = str(row["provenance"] or "INFERRED").upper()
+            sal_lama = normalisasi_salience(row["salience"], 1.0)
 
             if berhasil:
                 conf_baru = min(1.0, round(conf_lama + 0.10, 2))
                 hit_baru = hit_lama + 1
                 miss_baru = miss_lama
+                prov_baru = "VERIFIED"
+                # Boost pain salience (+0.20) hanya saat transisi pemulihan setelah gagal, bukan diulang-ulang setiap hit
+                if miss_lama > 0 and (prov_lama != "VERIFIED" or hit_lama == 0):
+                    delta_sal = 0.20
+                elif hit_baru >= 2:
+                    delta_sal = 0.08
+                else:
+                    delta_sal = 0.0
+                sal_baru = min(2.0, round(sal_lama + delta_sal, 2))
                 status_teks = "BERHASIL (Confidence meningkat 📈)"
             else:
                 conf_baru = max(0.1, round(conf_lama - 0.15, 2))
                 hit_baru = hit_lama
                 miss_baru = miss_lama + 1
+                prov_baru = "INFERRED" if (conf_baru < 0.50 or miss_baru > hit_lama) else prov_lama
+                sal_baru = max(1.0, sal_lama)
                 status_teks = "GAGAL (Confidence diturunkan 📉)"
 
             # Pertahankan penanda [AST_DRIFT] utuh (tidak terpotong di batas 400 char) saat catatan manual baru
@@ -479,10 +510,12 @@ def nilai_solusi(
                     miss_count = ?,
                     last_hit = CURRENT_TIMESTAMP,
                     is_stale = ?,
+                    provenance = ?,
+                    salience = ?,
                     catatan_evaluasi = COALESCE(NULLIF(?, ''), catatan_evaluasi)
                 WHERE id = ?
                 """,
-                (conf_baru, hit_baru, miss_baru, is_stale_baru, catatan_simpan, int(id_solusi)),
+                (conf_baru, hit_baru, miss_baru, is_stale_baru, prov_baru, sal_baru, catatan_simpan, solusi_id_int),
             )
 
             conn.execute(
@@ -491,7 +524,7 @@ def nilai_solusi(
                     (solusi_id, kode_proyek, berhasil, confidence_sebelum, confidence_sesudah, catatan)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (int(id_solusi), kode, 1 if berhasil else 0, conf_lama, conf_baru, catatan_bersih or None),
+                (solusi_id_int, kode, 1 if berhasil else 0, conf_lama, conf_baru, catatan_bersih or None),
             )
 
             # Catat snapshot evaluasi terbaru ke log pembelajaran
@@ -500,7 +533,7 @@ def nilai_solusi(
     info_catatan = f" | Catatan: {catatan_bersih}" if catatan_bersih else ""
     return (
         f"[Karjimut Feedback #{id_solusi}] Status: {status_teks} | "
-        f"Confidence: {conf_lama} -> {conf_baru} | Hits: {hit_baru} | Misses: {miss_baru}{info_catatan}"
+        f"Confidence: {conf_lama} -> {conf_baru} | Hits: {hit_baru} | Misses: {miss_baru} | Source: {prov_baru}{info_catatan}"
     )
 
 

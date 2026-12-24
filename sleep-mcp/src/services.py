@@ -166,7 +166,7 @@ def tambah_solusi(conn: sqlite3.Connection, kode_proyek: str, tag_masalah: str, 
         logger.debug("Precompute embedding tambah_solusi dilewati: %s", exc)
     with transaksi(conn):
         cur = conn.execute(
-            "INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten) VALUES (?, ?, ?)",
+            "INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, provenance) VALUES (?, ?, ?, 'VERIFIED')",
             (kode, tag_str, solusi),
         )
         new_id = int(cur.lastrowid)
@@ -210,7 +210,8 @@ def perbarui_solusi(
         conn.execute(
             """
             UPDATE laci_arsip
-            SET tag_masalah = ?, solusi_paten = ?, catatan_evaluasi = NULLIF(?, ''), waktu_dibuat = CURRENT_TIMESTAMP
+            SET tag_masalah = ?, solusi_paten = ?, provenance = 'VERIFIED',
+                catatan_evaluasi = NULLIF(?, ''), waktu_dibuat = CURRENT_TIMESTAMP
             WHERE id = ? AND kode_proyek = ?
             """,
             (tag_str, solusi, cat_bersih, sid, kode),
@@ -250,7 +251,8 @@ def hitung_self_assessment_proyek(conn: sqlite3.Connection, kode_proyek: str) ->
             COALESCE(SUM(hit_count), 0) AS total_hit,
             COALESCE(SUM(miss_count), 0) AS total_miss,
             COALESCE(SUM(CASE WHEN confidence >= 0.85 THEN 1 ELSE 0 END), 0) AS total_proven,
-            COALESCE(SUM(CASE WHEN is_stale = 1 THEN 1 ELSE 0 END), 0) AS total_stale
+            COALESCE(SUM(CASE WHEN is_stale = 1 THEN 1 ELSE 0 END), 0) AS total_stale,
+            COALESCE(SUM(CASE WHEN COALESCE(NULLIF(provenance, ''), CASE WHEN COALESCE(hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END) = 'VERIFIED' THEN 1 ELSE 0 END), 0) AS total_verified
         FROM laci_arsip
         WHERE kode_proyek = ?
         """,
@@ -263,6 +265,7 @@ def hitung_self_assessment_proyek(conn: sqlite3.Connection, kode_proyek: str) ->
     total_miss = int(row_stats["total_miss"])
     total_proven = int(row_stats["total_proven"])
     total_stale = int(row_stats["total_stale"])
+    total_verified = int(row_stats["total_verified"])
     total_eval = total_hit + total_miss
 
     hit_rate = round((total_hit / total_eval) * 100.0, 1) if total_eval > 0 else 0.0
@@ -296,6 +299,7 @@ def hitung_self_assessment_proyek(conn: sqlite3.Connection, kode_proyek: str) ->
         "success_rate_persen": success_rate,
         "total_proven": total_proven,
         "total_stale": total_stale,
+        "total_verified": total_verified,
         "tren_positif": tren_positif,
         "riwayat": [dict(r) for r in history_logs],
     }

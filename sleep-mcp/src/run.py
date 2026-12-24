@@ -8,6 +8,7 @@ Memungkinkan pengguna menjalankan seluruh komponen Karjimut tanpa setup manual:
   karjimut benchmark                  -> Jalankan Simulasi Benchmark Efisiensi & Retensi Token
   karjimut mcp                        -> Jalankan FastMCP Server (stdio) + Embedded Idle Watcher
   karjimut shield <subcmd>            -> Jalankan Context Shield CLI (index, preflight, exec, get, dead-end, stats)
+  karjimut map                        -> Ekspor peta memori interaktif read-only (memory_map.html)
   karjimut setup-ide                  -> Tampilkan / pasang otomatis konfigurasi MCP & Bootstrap Rules
   karjimut build-exe                  -> Kemas Karjimut menjadi aplikasi mandiri Karjimut.exe (PyInstaller)
 """
@@ -840,6 +841,13 @@ def main() -> None:
             from src.context_shield.cli import main as shield_main
         sys.exit(shield_main(sys.argv[2:]))
 
+    if len(sys.argv) >= 2 and sys.argv[1] == "map":
+        try:
+            from .memory_map import main as map_main
+        except ImportError:
+            from src.memory_map import main as map_main
+        sys.exit(map_main(sys.argv[2:]))
+
     try:
         from . import __app_name__, __version__
     except Exception:
@@ -870,6 +878,7 @@ def main() -> None:
             "benchmark",
             "mcp",
             "shield",
+            "map",
             "setup",
             "setup-ide",
             "team-key",
