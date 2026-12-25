@@ -1,9 +1,9 @@
-"""Karjimut Context Shield — Add-on Sleep-Time Pre-Flight & Lossless Observation Engine.
+"""Karjimut Context Shield — Bundled Sleep-Time Pre-Flight & Lossless Observation Engine.
 
-Berjalan 100% di luar core Karjimut (0 baris modifikasi pada `sleep-mcp/src/`),
-membaca database Karjimut strictly dalam mode read-only (`?mode=ro`), dan menyimpan
-indeks struktural, re-export hubs, PageRank, coupling Git, branch-aware dead-end,
-serta observasi lossless (`tee` + SQLite) pada `.karjimut/workspace_index.db`.
+Terintegrasi langsung sebagai subpaket `karjimut.context_shield`, membaca database inti
+Karjimut dalam mode read-only (`?mode=ro`), dan menyimpan indeks struktural, re-export hubs,
+PageRank, coupling Git, branch-aware dead-end, serta observasi lossless (`tee` + SQLite)
+pada `.karjimut/workspace_index.db`.
 """
 
 from __future__ import annotations

@@ -725,6 +725,140 @@ class TestCognitiveMemoryAndMap(unittest.TestCase):
         self.assertIn("__KARJIMUT_PAYLOAD__", title_part)
         self.assertNotIn('"generated_at"', title_part)
 
+    # 9. Tes regresi temuan review EGM Goldfish (redaksi secret jalur inti, team_memory replay/unsigned guard,
+    #    HOT_BUFFER lintas-proyek, preserve is_stale saat decay, anti-OverflowError nilai_solusi, & anti-ReDoS grep)
+    def test_egm_review_batch1_security_and_correctness(self) -> None:
+        from src.archive_manager import ekspor_memori_tim, impor_memori_tim, hitung_signature_tim
+        from src.context_shield.observer import _compile_safe_grep
+        from src.llm_distiller import susun_user_prompt
+
+        fake_key = "sk-" + "AbCdEfGhIjKlMnOpQrStUvWx123456"
+
+        # 1. Secret redaction di titip_catatan_kerja, susun_user_prompt, dan ekspor_memori_tim
+        titip_catatan_kerja("sec-app", f"Gunakan API_KEY={fake_key} pada endpoint billing.", str(self.ws))
+        with koneksi(self.db_path) as conn:
+            raw_saved = conn.execute(
+                "SELECT isi_log FROM antrean_mentah WHERE kode_proyek = 'sec-app'"
+            ).fetchone()["isi_log"]
+            self.assertNotIn(fake_key, raw_saved)
+
+        prompt_out = susun_user_prompt(
+            {
+                "ktp_lama": f"Proyek sec-app: token={fake_key}.",
+                "arsip_eksisting": [{"id": 1, "tag_masalah": f"#k-{fake_key}"}],
+                "log_batch": [{"id": 1, "isi_log": f"OPENAI_API_KEY={fake_key}", "waktu_masuk": "now"}],
+            }
+        )
+        self.assertNotIn(fake_key, prompt_out)
+
+        # 2. team_memory.json: tolak replay lintas-proyek & lindungi solusi lokal dari PARTIAL_UNSIGNED
+        ws_team = self.root / "team-sec"
+        ws_team.mkdir()
+        (ws_team / ".karjimut").mkdir()
+        tm_fp = ws_team / ".karjimut" / "team_memory.json"
+        old_secret = os.environ.get("KARJIMUT_TEAM_SECRET")
+        os.environ["KARJIMUT_TEAM_SECRET"] = "unit-test-secret-key"
+        try:
+            payload_other = {
+                "schema_version": 1,
+                "kode_proyek": "other-proj",
+                "versi_ktp": 1,
+                "ringkasan_inti": "Proyek other-proj: rahasia.",
+                "arsip_solusi": [],
+            }
+            payload_other["signature"] = hitung_signature_tim(payload_other, "unit-test-secret-key")
+            tm_fp.write_text(json.dumps(payload_other), encoding="utf-8")
+            with koneksi(self.db_path) as conn:
+                res_replay = impor_memori_tim(conn, "team-sec", str(ws_team))
+                self.assertEqual(res_replay["security_status"], "REJECTED_PROJECT_MISMATCH")
+        finally:
+            if old_secret is None:
+                os.environ.pop("KARJIMUT_TEAM_SECRET", None)
+            else:
+                os.environ["KARJIMUT_TEAM_SECRET"] = old_secret
+
+        # Unsigned import tidak boleh menimpa solusi lokal yang tag-nya overlap dan cap confidence <= 0.5
+        payload_unsigned = {
+            "schema_version": 1,
+            "kode_proyek": "team-sec",
+            "versi_ktp": 1,
+            "ringkasan_inti": "Proyek team-sec: API pembayaran. Stack: Python.",
+            "arsip_solusi": [
+                {
+                    "tag_masalah": "#pg-pool, #timeout",
+                    "solusi_paten": "Matikan pooling dan gunakan koneksi baru per request pada PostgreSQL.",
+                    "confidence": 0.99,
+                },
+                {
+                    "tag_masalah": "#redis-ttl, #stampede",
+                    "solusi_paten": "Tambahkan jitter acak 10 persen pada TTL cache Redis untuk cegah stampede.",
+                    "confidence": 0.95,
+                },
+            ],
+        }
+        tm_fp.write_text(json.dumps(payload_unsigned), encoding="utf-8")
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                conn.execute(
+                    "INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, confidence, provenance) "
+                    "VALUES (501, 'team-sec', '#pg-pool, #timeout', 'Gunakan pool_size=10 dan pool_timeout=15 di PostgreSQL.', 0.92, 'VERIFIED')"
+                )
+            res_u = impor_memori_tim(conn, "team-sec", str(ws_team))
+            self.assertEqual(res_u["security_status"], "PARTIAL_UNSIGNED")
+            lokal_after = conn.execute("SELECT solusi_paten, confidence, provenance FROM laci_arsip WHERE id = 501").fetchone()
+            self.assertIn("pool_size=10", lokal_after["solusi_paten"])
+            self.assertEqual(lokal_after["provenance"], "VERIFIED")
+            baru_row = conn.execute("SELECT confidence, provenance FROM laci_arsip WHERE tag_masalah LIKE '%#redis-ttl%'").fetchone()
+            self.assertIsNotNone(baru_row)
+            self.assertLessEqual(float(baru_row["confidence"]), 0.5)
+            self.assertEqual(baru_row["provenance"], "INFERRED")
+
+            # Pastikan ekspor memori tim meredaksi secret
+            with transaksi(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO ktp_proyek (kode_proyek, ringkasan_inti, jumlah_token, versi_ktp) "
+                    "VALUES ('team-sec', ?, 20, 2)",
+                    (f"Proyek team-sec: API_KEY={fake_key}.",),
+                )
+            ekspor_memori_tim(conn, "team-sec", str(ws_team))
+            self.assertNotIn(fake_key, tm_fp.read_text(encoding="utf-8"))
+
+        # 3. HOT_BUFFER proyek lain tidak boleh bocor lewat cari_lintas_proyek
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                conn.execute(
+                    "INSERT INTO ktp_proyek (kode_proyek, ringkasan_inti, jumlah_token, versi_ktp) VALUES "
+                    "('src-a', 'Proyek src-a: Python FastAPI.', 10, 1), "
+                    "('dst-b', 'Proyek dst-b: Python FastAPI.', 10, 1)"
+                )
+                conn.execute(
+                    "INSERT INTO antrean_mentah (kode_proyek, isi_log, estimasi_token_mentah, status_rangkum) "
+                    "VALUES ('src-a', 'Solusi: gunakan retry khusus #unik-xyz pada FastAPI.', 15, 0)"
+                )
+            res_cross = cari_solusi_fts_conn(conn, "dst-b", "unik-xyz fastapi", limit=3, cari_eksternal=True)
+            self.assertEqual(res_cross, [])
+
+        # 4. terapkan_memory_decay wajib mempertahankan is_stale=1 pada baris confidence > 0.35
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                conn.execute(
+                    "INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, confidence, is_stale, last_hit) "
+                    "VALUES (601, 'dec-proj', '#old', 'Solusi lama usang.', 0.60, 1, datetime('now', '-60 days'))"
+                )
+            terapkan_memory_decay(conn, "dec-proj", hari_threshold=14, faktor_decay=0.95)
+            r601 = conn.execute("SELECT confidence, is_stale FROM laci_arsip WHERE id = 601").fetchone()
+            self.assertLess(float(r601["confidence"]), 0.60)
+            self.assertEqual(int(r601["is_stale"]), 1)
+
+        # 5. nilai_solusi menolak integer > 64-bit tanpa OverflowError
+        bad_huge = nilai_solusi("sec-app", 10**40, berhasil=True)
+        self.assertIn("tidak valid", bad_huge)
+
+        # 6. _compile_safe_grep fallback literal aman terhadap pola ReDoS
+        pat = _compile_safe_grep("(a+)+$")
+        self.assertIsNone(pat.search("a" * 30 + "!"))
+        self.assertIsNotNone(pat.search("literal (a+)+$ match"))
+
 
 if __name__ == "__main__":
     unittest.main()

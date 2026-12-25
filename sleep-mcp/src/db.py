@@ -291,10 +291,21 @@ def resolve_proyek(
     return kode
 
 
+def _norm_db_key(path: str) -> str:
+    if path == ":memory:":
+        return path
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return path
+
+
 def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     """Membuka koneksi SQLite dengan PRAGMA konkurensi wajib dan memuat sqlite-vec."""
     path = db_path or get_settings().db_path
-    sudah_init = path in _initialized_paths and path != ":memory:"
+    key = _norm_db_key(path)
+    with _init_lock:
+        sudah_init = key in _initialized_paths and path != ":memory:" and Path(path).is_file()
     if path != ":memory:" and not sudah_init:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(
@@ -305,12 +316,19 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     )
     conn.row_factory = sqlite3.Row
     if _HAVE_SQLITE_VEC:
+        ext_enabled = False
         try:
             conn.enable_load_extension(True)
+            ext_enabled = True
             sqlite_vec.load(conn)
-            conn.enable_load_extension(False)
         except Exception as exc:
             logger.debug("Info sqlite-vec load: %s", exc)
+        finally:
+            if ext_enabled:
+                try:
+                    conn.enable_load_extension(False)
+                except Exception:
+                    pass
     pragmas = PRAGMA_SESI_CEPAT if sudah_init else PRAGMA_KONEKSI
     for pragma in pragmas:
         conn.execute(pragma)
@@ -417,15 +435,22 @@ def init_db(db_path: str | None = None) -> str:
                     logger.warning("Inisialisasi laci_arsip_vec dilewati: %s", exc)
     finally:
         conn.close()
-    with _init_lock:
-        _initialized_paths.add(path)
+    if path != ":memory:":
+        key = _norm_db_key(path)
+        with _init_lock:
+            _initialized_paths.add(key)
     return path
 
 
 def pastikan_db(db_path: str | None = None) -> str:
     """Menjalankan :func:`init_db` sekali per path per proses (idempoten)."""
     path = db_path or get_settings().db_path
-    if path in _initialized_paths and (path == ":memory:" or Path(path).exists()):
+    if path == ":memory:":
+        return path
+    key = _norm_db_key(path)
+    with _init_lock:
+        sudah = key in _initialized_paths and Path(path).is_file()
+    if sudah:
         return path
     return init_db(path)
 

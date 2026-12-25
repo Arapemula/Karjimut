@@ -677,11 +677,12 @@ def cari_hot_buffer_antrean(
             if not punya_penanda_solusi and not (tags_ditemukan and layak_masuk_laci_arsip(isi, tags_ditemukan)):
                 continue
             tag_str = ", ".join(tags_ditemukan) if tags_ditemukan else "#hot-buffer"
+            cuplikan_hb = isi if len(isi) <= 360 else (isi[:359].rstrip() + "…")
             kandidat = {
                 "id": -int(r["id"]),  # ID negatif penanda entri hot-buffer sementara
                 "kode_proyek": r["kode_proyek"],
                 "tag_masalah": tag_str,
-                "solusi_paten": f"[Hot-Buffer Antrean] {isi}",
+                "solusi_paten": f"[Hot-Buffer Antrean] {cuplikan_hb}",
                 "waktu_dibuat": r["waktu_masuk"],
                 "confidence": 0.72,
                 "hit_count": 0,
@@ -742,7 +743,14 @@ def cari_lintas_proyek(
 
         hasil_lintas: list[dict[str, Any]] = []
         for sim_skor, p_kode in kandidat_proyek[:3]:
-            hasil = cari_solusi_fts_conn(conn, p_kode, kata_kunci, limit=limit, cari_eksternal=False)
+            hasil = cari_solusi_fts_conn(
+                conn,
+                p_kode,
+                kata_kunci,
+                limit=limit,
+                cari_eksternal=False,
+                include_hot_buffer=False,
+            )
             for h in hasil:
                 if not _hasil_memenuhi_relevansi(h, unit_spesifik):
                     continue
@@ -773,6 +781,7 @@ def cari_solusi_fts_conn(
     kata_kunci: str,
     limit: int = 3,
     cari_eksternal: bool = True,
+    include_hot_buffer: bool = True,
 ) -> list[dict[str, Any]]:
     """Versi :func:`cari_solusi_fts` hybrid (BM25 + Vector + RRF + Hot-Buffer + Cross-Project Fallback)."""
     kode = normalisasi_kode_proyek(kode_proyek)
@@ -821,7 +830,7 @@ def cari_solusi_fts_conn(
         hasil = []
 
     # 4. Fallback Hot-Buffer (antrean_mentah yang belum dirangkum) pada proyek aktif
-    if not hasil and unit_spesifik:
+    if not hasil and unit_spesifik and include_hot_buffer:
         hasil = cari_hot_buffer_antrean(conn, kode, kata_kunci, unit_spesifik, limit=limit)
 
     # 5. Fallback Lintas Proyek jika belum ada solusi pada proyek aktif

@@ -87,7 +87,7 @@ def hitung_metrik_proyek(conn: sqlite3.Connection, kode_proyek: str) -> dict[str
         a: {"count": 0, "mentah": 0, "aktual": 0}
         for a in (AKTIVITAS_READ_KTP, AKTIVITAS_WRITE_LOG, AKTIVITAS_SEARCH_SOLUSI, AKTIVITAS_SLEEP)
     }
-    t_baseline = t_aktif_mcp = t_sleep_llm = 0
+    t_read_mentah = t_write_mentah = t_search_mentah = t_aktif_mcp = t_sleep_llm = 0
     for r in rows:
         akt = r["jenis_aktivitas"]
         if akt in breakdown:
@@ -96,12 +96,21 @@ def hitung_metrik_proyek(conn: sqlite3.Connection, kode_proyek: str) -> dict[str
                 "mentah": int(r["total_mentah"]),
                 "aktual": int(r["total_aktual"]),
             }
-        if akt in (AKTIVITAS_READ_KTP, AKTIVITAS_WRITE_LOG, AKTIVITAS_SEARCH_SOLUSI):
-            t_baseline += int(r["total_mentah"])
+        if akt == AKTIVITAS_READ_KTP:
+            t_read_mentah += int(r["total_mentah"])
+            t_aktif_mcp += int(r["total_aktual"])
+        elif akt == AKTIVITAS_WRITE_LOG:
+            t_write_mentah += int(r["total_mentah"])
+            t_aktif_mcp += int(r["total_aktual"])
+        elif akt == AKTIVITAS_SEARCH_SOLUSI:
+            t_search_mentah += int(r["total_mentah"])
             t_aktif_mcp += int(r["total_aktual"])
         elif akt == AKTIVITAS_SLEEP:
             t_sleep_llm += int(r["total_aktual"])
 
+    # Hindari double-counting: TOOL_READ_KTP sudah menjumlah ulang log mentah processed per sesi,
+    # jadi jangan dijumlahkan lagi dengan TOOL_WRITE_LOG pada t_baseline.
+    t_baseline = (t_read_mentah if t_read_mentah > 0 else t_write_mentah) + t_search_mentah
     if t_baseline == 0 and breakdown[AKTIVITAS_SLEEP]["mentah"] > 0:
         t_baseline = breakdown[AKTIVITAS_SLEEP]["mentah"]
 

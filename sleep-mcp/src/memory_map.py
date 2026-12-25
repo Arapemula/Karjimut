@@ -357,14 +357,22 @@ def kumpulkan_data_peta_memori(
                 """,
                 (kode,),
             ).fetchall()
-            t_base = t_akt = t_sleep_base = 0
+            t_read_base = t_write_base = t_search_base = t_akt = t_sleep_base = 0
             for mr in m_rows:
                 ja = str(mr["jenis_aktivitas"])
-                if ja in ("TOOL_READ_KTP", "TOOL_WRITE_LOG", "TOOL_SEARCH_SOLUSI"):
-                    t_base += int(mr["mentah"])
+                if ja == "TOOL_READ_KTP":
+                    t_read_base += int(mr["mentah"])
+                    t_akt += int(mr["aktual"])
+                elif ja == "TOOL_WRITE_LOG":
+                    t_write_base += int(mr["mentah"])
+                    t_akt += int(mr["aktual"])
+                elif ja == "TOOL_SEARCH_SOLUSI":
+                    t_search_base += int(mr["mentah"])
                     t_akt += int(mr["aktual"])
                 elif ja == "SLEEP_CONSOLIDATION":
                     t_sleep_base += int(mr["mentah"])
+            # Hindari double-counting antara TOOL_READ_KTP dan TOOL_WRITE_LOG
+            t_base = (t_read_base if t_read_base > 0 else t_write_base) + t_search_base
             if t_base == 0 and t_sleep_base > 0:
                 t_base = t_sleep_base
             eff = max(0.0, ((t_base - t_akt) / t_base) * 100.0) if t_base > 0 else 0.0

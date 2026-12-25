@@ -309,7 +309,7 @@ def jalankan_unit_test() -> int:
     pastikan_lingkungan_siap()
     print("\n[Karjimut] Menjalankan Unit & Integration Test...\n")
     return subprocess.call(
-        [_get_console_python(), "-m", "pytest", "tests/test_unit_core.py", "tests/test_v2_features.py", "-v"],
+        [_get_console_python(), "-m", "pytest", "tests", "-v"],
         cwd=str(ROOT_DIR),
     )
 
@@ -437,6 +437,8 @@ def _inject_mcp_into_json(
     serta membuat salinan cadangan ``.bak`` sebelum memodifikasi file yang ada.
     """
     try:
+        if config_path.is_symlink() or config_path.parent.is_symlink():
+            return False
         data: dict[str, object] = {}
         file_lama_ada = config_path.exists()
         if file_lama_ada:
@@ -459,11 +461,15 @@ def _inject_mcp_into_json(
         mcp_servers[server_name] = server_config
         konten_baru = json.dumps(data, indent=2) + "\n"
         if file_lama_ada:
-            try:
-                shutil.copyfile(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
-            except Exception:
-                pass
-        config_path.write_text(konten_baru, encoding="utf-8")
+            bak_path = config_path.with_suffix(config_path.suffix + ".bak")
+            if not bak_path.exists():
+                try:
+                    shutil.copyfile(config_path, bak_path)
+                except Exception:
+                    pass
+        tmp_cfg = config_path.with_suffix(config_path.suffix + f".{os.getpid()}.tmp")
+        tmp_cfg.write_text(konten_baru, encoding="utf-8")
+        os.replace(tmp_cfg, config_path)
         return True
     except Exception:
         return False
@@ -499,18 +505,19 @@ def auto_inject_mcp_ke_semua_ide(verbose: bool = True, dry_run: bool = False) ->
                     print(f"  {prefix_log} [OK] Claude Desktop: {cp}")
             break
 
-    # 2. Cursor (Global MCP & Global Rules)
+    # 2. Cursor (Global MCP & Global Rules — hanya bila Cursor terpasang/pernah dipakai)
     cursor_mcp = home / ".cursor" / "mcp.json"
-    if _inject_mcp_into_json(cursor_mcp, server_cfg, dry_run=dry_run):
-        if not dry_run:
-            rule_md_src = RULES_TEMPLATE_DIR / "antigravity_rules.md"
-            if rule_md_src.exists():
-                isi_rule = rule_md_src.read_text(encoding="utf-8")
-                cursor_rule_dir = home / ".cursor" / "rules"
-                _tulis_jika_berubah(cursor_rule_dir / "karjimut.mdc", isi_rule)
-        terinjeksi.append(f"Cursor ({cursor_mcp})")
-        if verbose:
-            print(f"  {prefix_log} [OK] Cursor (Global MCP & Rules): {cursor_mcp}")
+    if cursor_mcp.parent.exists() or cursor_mcp.exists():
+        if _inject_mcp_into_json(cursor_mcp, server_cfg, dry_run=dry_run):
+            if not dry_run:
+                rule_md_src = RULES_TEMPLATE_DIR / "antigravity_rules.md"
+                if rule_md_src.exists():
+                    isi_rule = rule_md_src.read_text(encoding="utf-8")
+                    cursor_rule_dir = home / ".cursor" / "rules"
+                    _tulis_jika_berubah(cursor_rule_dir / "karjimut.mdc", isi_rule)
+            terinjeksi.append(f"Cursor ({cursor_mcp})")
+            if verbose:
+                print(f"  {prefix_log} [OK] Cursor (Global MCP & Rules): {cursor_mcp}")
 
     # 3. Windsurf
     windsurf_cfg = home / ".codeium" / "windsurf" / "mcp_config.json"
@@ -526,7 +533,7 @@ def auto_inject_mcp_ke_semua_ide(verbose: bool = True, dry_run: bool = False) ->
     if gemini_home.exists():
         try:
             agy_mcp_cfg = gemini_home / "config" / "mcp_config.json"
-            _inject_mcp_into_json(agy_mcp_cfg, server_cfg, dry_run=dry_run)
+            agy_ok = _inject_mcp_into_json(agy_mcp_cfg, server_cfg, dry_run=dry_run)
 
             if not dry_run:
                 legacy_agy_mcp = gemini_home / "antigravity" / "mcp_config.json"
@@ -551,11 +558,15 @@ def auto_inject_mcp_ke_semua_ide(verbose: bool = True, dry_run: bool = False) ->
                             shutil.copyfile(global_gemini_md, global_gemini_md.with_suffix(".md.bak"))
                             sisa_user = _bersihkan_blok_karjimut_dari_teks(existing_raw)
                             _tulis_jika_berubah(global_gemini_md, (sisa_user + "\n") if sisa_user else "")
-            terinjeksi.append(f"Antigravity/Gemini ({agy_mcp_cfg})")
+            if agy_ok:
+                terinjeksi.append(f"Antigravity/Gemini ({agy_mcp_cfg})")
+                if verbose:
+                    print(f"  {prefix_log} [OK] Antigravity / Gemini CLI: {agy_mcp_cfg}")
+            elif verbose:
+                print(f"  {prefix_log} [SKIP] Antigravity / Gemini CLI gagal menulis: {agy_mcp_cfg}")
+        except Exception as exc:
             if verbose:
-                print(f"  {prefix_log} [OK] Antigravity / Gemini CLI: {agy_mcp_cfg}")
-        except Exception:
-            pass
+                print(f"  {prefix_log} [SKIP] Antigravity / Gemini CLI error: {exc}")
 
     # 5. VS Code Extensions (Cline & Roo Code)
     vscode_exts = [
@@ -710,14 +721,21 @@ def jalankan_team_key(
             baru_dibuat = True
         if mode == "file":
             target_file = ws / ".karjimut" / ".team_secret"
+            if target_file.parent.is_symlink() or target_file.is_symlink():
+                print(f"[Ditolak] Path target secret tidak boleh symlink: {target_file}")
+                return 1
             target_file.parent.mkdir(parents=True, exist_ok=True)
             target_file.write_text(secret + "\n", encoding="utf-8")
             try:
                 os.chmod(target_file, 0o600)
             except OSError:
                 pass
-            if force and secret_env:
-                _simpan_secret_ke_env_workspace(env_fp, "KARJIMUT_TEAM_SECRET", secret)
+            if force:
+                for kf in secret_files:
+                    if kf != target_file and kf.is_file() and not kf.is_symlink():
+                        kf.write_text(secret + "\n", encoding="utf-8")
+                if secret_env:
+                    _simpan_secret_ke_env_workspace(env_fp, "KARJIMUT_TEAM_SECRET", secret)
             print(f"[Sukses] Kunci tim tersimpan di: {target_file}")
         else:
             _simpan_secret_ke_env_workspace(env_fp, "KARJIMUT_TEAM_SECRET", secret)
@@ -737,7 +755,7 @@ def jalankan_team_key(
 
     # Tandatangani team_memory.json eksisting setelah lolos validasi skema & konten
     for fp in (ws / ".karjimut" / "team_memory.json", ws / ".sleep-mcp" / "team_memory.json"):
-        if not fp.is_file():
+        if fp.parent.is_symlink() or fp.is_symlink() or not fp.is_file():
             continue
         try:
             data = json.loads(fp.read_text(encoding="utf-8"))
@@ -858,7 +876,7 @@ def main() -> None:
                 from karjimut import __app_name__, __version__
             except Exception:
                 __app_name__ = "Karjimut"
-                __version__ = "2.2.1"
+                __version__ = "2.2.2"
 
     parser = argparse.ArgumentParser(description="Karjimut One-Step Runner")
     parser.add_argument(

@@ -22,7 +22,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .archive_manager import _path_workspace_diizinkan, normalisasi_salience
+from .archive_manager import _path_workspace_diizinkan, normalisasi_salience, parse_id_solusi_aman
 
 from .config import (
     AKTIVITAS_READ_KTP,
@@ -194,7 +194,7 @@ def baca_ktp_proyek(kode_proyek: str, path_workspace: str | None = None) -> str:
                 ]
                 if pending_rows:
                     cuplikan = "; ".join(
-                        f"#{r['id']}: {str(r['isi_log']).splitlines()[0][:100]}" for r in pending_rows
+                        f"#{r['id']}: {sanitasi_pesan_error(str(r['isi_log']).splitlines()[0])[:100]}" for r in pending_rows
                     )
                     tail_parts.append(f"[Hot-Buffer Pending ({total_pending} catatan): {cuplikan}]")
                 if drift_notice:
@@ -215,7 +215,7 @@ def baca_ktp_proyek(kode_proyek: str, path_workspace: str | None = None) -> str:
         if perlu_sinkron_vektor:
             from .embedding import sinkron_vektor_laci_arsip
 
-            sinkron_vektor_laci_arsip(conn, limit=50)
+            sinkron_vektor_laci_arsip(conn, limit=50, kode_proyek=kode)
 
     return respons
 
@@ -280,6 +280,7 @@ def titip_catatan_kerja(
         return "[Karjimut] Ringkasan aksi tidak boleh kosong."
     if len(isi_log) > MAX_LOG_CHARS:
         isi_log = isi_log[:MAX_LOG_CHARS]
+    isi_log = sanitasi_pesan_error(isi_log)
     isi_log = _RE_PROMPT_BREAKOUT.sub(r"(\1)", isi_log)
     baris_aman = [b for b in isi_log.splitlines() if not _RE_PROMPT_INJECTION.search(b)]
     isi_log = "\n".join(baris_aman).strip()
@@ -386,10 +387,26 @@ def cari_laci_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | No
                     f"{idx}. [ID #{item['id']} | {prov_label} | {item['tag_masalah']}{skor_info}]\n"
                     f"   Solusi: {item['solusi_paten']}{baris_drift}"
                 )
-            ids_str = "/".join(str(x["id"]) for x in hasil)
-            baris_hasil.append(
-                f"-> Panggil nilai_solusi(\"{kode}\", <id: {ids_str}>, berhasil=True/False) setelah solusi dicoba/diuji."
-            )
+            id_lokal_valid = [
+                str(x["id"])
+                for x in hasil
+                if int(x.get("id") or 0) > 0 and not x.get("lintas_proyek") and not x.get("hot_buffer")
+            ]
+            if id_lokal_valid:
+                ids_str = "/".join(id_lokal_valid)
+                baris_hasil.append(
+                    f"-> Panggil nilai_solusi(\"{kode}\", <id: {ids_str}>, berhasil=True/False) setelah solusi dicoba/diuji."
+                )
+            else:
+                lintas_refs = [
+                    f"{x.get('proyek_asal')}:#{x['id']}"
+                    for x in hasil
+                    if int(x.get("id") or 0) > 0 and x.get("lintas_proyek") and x.get("proyek_asal")
+                ]
+                if lintas_refs:
+                    baris_hasil.append(
+                        f"-> Solusi diadopsi lintas proyek ({', '.join(lintas_refs)}); beri feedback memakai proyek_asal tersebut bila diuji."
+                    )
             respons = "\n".join(baris_hasil)
 
         token_aktual = hitung_token(respons)
@@ -432,12 +449,9 @@ def nilai_solusi(
 
     if isinstance(id_solusi, bool):
         return "[Karjimut Feedback] Parameter id_solusi tidak valid (tidak boleh boolean)."
-    try:
-        solusi_id_int = int(id_solusi)
-    except (TypeError, ValueError):
-        return f"[Karjimut Feedback] Parameter id_solusi tidak valid: {id_solusi}"
-    if solusi_id_int <= 0:
-        return f"[Karjimut Feedback] Parameter id_solusi harus bilangan bulat positif: {solusi_id_int}"
+    solusi_id_int = parse_id_solusi_aman(id_solusi)
+    if solusi_id_int is None:
+        return f"[Karjimut Feedback] Parameter id_solusi tidak valid (harus int positif 64-bit): {id_solusi}"
 
     catatan_bersih = ""
     if catatan is not None and str(catatan).strip():
@@ -488,11 +502,11 @@ def nilai_solusi(
                 sal_baru = max(1.0, sal_lama)
                 status_teks = "GAGAL (Confidence diturunkan 📉)"
 
-            # Pertahankan penanda [AST_DRIFT] utuh (tidak terpotong di batas 400 char) saat catatan manual baru
-            # ditambahkan agar Sleep Cycle tidak mengira drift belum pernah diaudit lalu memotong confidence dua kali.
+            # Pertahankan penanda [AST_DRIFT] / [AST_MOVED] utuh (tidak terpotong di batas 400 char)
             catatan_simpan = catatan_bersih
-            if catatan_bersih and "[AST_DRIFT]" in catatan_lama and "[AST_DRIFT]" not in catatan_bersih:
-                drift_idx = catatan_lama.find("[AST_DRIFT]")
+            marker_ast = "[AST_DRIFT]" if "[AST_DRIFT]" in catatan_lama else ("[AST_MOVED]" if "[AST_MOVED]" in catatan_lama else "")
+            if catatan_bersih and marker_ast and marker_ast not in catatan_bersih:
+                drift_idx = catatan_lama.find(marker_ast)
                 drift_tail = catatan_lama[drift_idx:].strip()[:400]
                 sisa_cat = 400 - len(drift_tail) - 3
                 if sisa_cat <= 0:

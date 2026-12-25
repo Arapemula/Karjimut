@@ -174,6 +174,7 @@ class CodeSnapshot:
     by_basename: dict[str, list[str]] = field(default_factory=dict)
     symbols_global: set[str] = field(default_factory=set)
     symbols_by_file: dict[str, set[str]] = field(default_factory=dict)
+    partial_scan: bool = False
 
 
 def _tambah_file_ke_snapshot(snap: CodeSnapshot, rel_path: str) -> None:
@@ -206,8 +207,14 @@ def _tambah_simbol_ke_snapshot(snap: CodeSnapshot, rel_path: str, name: str) -> 
 
 def _coba_baca_sidecar_ast(workspace: Path, refresh: bool = True) -> CodeSnapshot | None:
     """Membaca indeks AST dari `.karjimut/workspace_index.db` (strict read-only) bila tersedia."""
-    sidecar_db = workspace / ".karjimut" / "workspace_index.db"
-    if not sidecar_db.is_file():
+    sidecar_dir = workspace / ".karjimut"
+    sidecar_db = sidecar_dir / "workspace_index.db"
+    if sidecar_dir.is_symlink() or sidecar_db.is_symlink() or not sidecar_db.is_file():
+        return None
+    try:
+        if not sidecar_db.resolve().is_relative_to(workspace.resolve()):
+            return None
+    except OSError:
         return None
 
     # Refresh inkremental cepat (~30-140ms) bila Context Shield tersedia (prioritas bundled `.context_shield`).
@@ -326,6 +333,7 @@ def _pindai_workspace_stdlib_ast(workspace: Path) -> CodeSnapshot:
                             break
 
             if scanned >= _MAX_SCAN_FILES:
+                snap.partial_scan = True
                 return snap
 
     return snap
@@ -629,6 +637,9 @@ def audit_drift_memori(
         teks_gab = f"{row['tag_masalah']} {row['solusi_paten']}"
         ev = evaluasi_drift_teks(teks_gab, snap, workspace=ws)
         missing = ev["missing_files"] + [f"{s}()" for s in ev["missing_symbols"]]
+        if snap.partial_scan and ev["missing_files"]:
+            # Jangan menghukum solusi sebagai drift saat pemindaian berhenti di batas _MAX_SCAN_FILES
+            missing = [f"{s}()" for s in ev["missing_symbols"]]
         moved = ev["moved_files"]
 
         conf_lama = float(row["confidence"])
@@ -670,10 +681,20 @@ def audit_drift_memori(
                 updates_solusi.append((conf_lama, stale_lama, catatan_baru, sid))
             detail_solusi.append({"id": sid, "status": "MOVED", "moved": moved[:3]})
         elif sudah_drift or (_MOVED_PREFIX in catatan_lama):
-            # Self-recovery: file/simbol muncul kembali (mis. setelah pindah branch)
+            # Self-recovery: file/simbol muncul kembali (mis. setelah pindah branch).
+            # Jangan menghidupkan lagi solusi yang telah ditandai SUPERSEDED di relasi_solusi.
             solusi_pulih += 1
             catatan_baru = _bersihkan_catatan_ast(catatan_lama)[:400]
-            if sudah_drift and miss_lama == 0:
+            pernah_superseded = False
+            try:
+                sup_row = conn.execute(
+                    "SELECT 1 FROM relasi_solusi WHERE target_id = ? AND relasi = 'SUPERSEDED' LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                pernah_superseded = sup_row is not None
+            except sqlite3.Error:
+                pernah_superseded = False
+            if sudah_drift and miss_lama == 0 and not pernah_superseded:
                 conf_baru = max(conf_lama, 0.55)
                 stale_baru = 0
             else:

@@ -12,7 +12,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/Cursor-0c1431?style=flat-square" alt="Cursor" />
-    <img src="https://img.shields.io/badge/Claude_Code_%26_Desktop-0c1431?style=flat-square" alt="Claude Code & Desktop" />
+    <img src="https://img.shields.io/badge/Claude_Desktop-0c1431?style=flat-square" alt="Claude Desktop" />
     <img src="https://img.shields.io/badge/Windsurf-0c1431?style=flat-square" alt="Windsurf" />
     <img src="https://img.shields.io/badge/Antigravity_IDE-0c1431?style=flat-square" alt="Antigravity IDE" />
     <img src="https://img.shields.io/badge/VS_Code_(Cline_%2F_Roo)-0c1431?style=flat-square" alt="VS Code Cline and Roo" />
@@ -30,7 +30,7 @@
 </div>
 
 > [!TIP]
-> **New in v2.2.0:** Brain-inspired memory upgrades — proven fixes stay sharp longer (**adaptive recall decay**), solutions clearly show **Verified vs. Inferred** proof status, hard-won fixes rise to the top, and `karjimut map --open` exports a 100% offline interactive memory map. Also includes **Context Shield** and **Self-Healing Memory**.
+> **New in v2.2:** Brain-inspired memory upgrades — proven fixes stay sharp longer (**adaptive recall decay**), solutions clearly show **Verified vs. Inferred** proof status, hard-won fixes rise to the top, and `karjimut map --open` exports a 100% offline interactive memory map. Also includes **Context Shield** and **Self-Healing Memory**.
 
 ---
 
@@ -106,7 +106,7 @@ pip install karjimut && karjimut setup
 | Active session context overhead | **Up to 86.8% less** |
 | Net savings (all overhead included) | **57.2% saved** — breaks even by Session 2 |
 | Average code navigation · test log cuts | **78.7%** · **93.3%** less *(100% impact &amp; root cause kept)* |
-| Bug fix recall speed &amp; accuracy | **Up to 17.7x faster** · **100% Top-1 match** · **0% false positives** |
+| Bug fix recall speed &amp; accuracy | **Up to 17.7x faster** *(0.45x–17.7x vs. linear scan)* · **100% Top-1 match** · **0% false positives** |
 | Project rule hygiene | **100% active kept** · **100% outdated retired** |
 
 ---

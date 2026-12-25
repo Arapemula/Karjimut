@@ -385,7 +385,9 @@ def test_cold_start_bootstrap_and_git_team_sync(temp_v2_db: str, tmp_path, monke
         hasil_cari = cari_solusi_fts_conn(conn, "tim-proyek", "#webhook-hmac", limit=2)
         assert len(hasil_cari) == 1
         assert "compare_digest" in hasil_cari[0]["solusi_paten"]
-        assert pytest.approx(float(hasil_cari[0]["confidence"]), 0.01) == 0.85
+        # Impor tanpa tanda tangan HMAC (PARTIAL_UNSIGNED) dibatasi confidence <= 0.5 & INFERRED
+        assert float(hasil_cari[0]["confidence"]) <= 0.5
+        assert hasil_cari[0]["provenance"] == "INFERRED"
 
 
 # ---------------------------------------------------------------------------

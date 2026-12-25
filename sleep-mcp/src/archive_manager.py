@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -173,6 +174,7 @@ def terapkan_memory_decay(
             SELECT id,
                    COALESCE(confidence, 0.7) AS confidence,
                    COALESCE(hit_count, 0) AS hit_count,
+                   COALESCE(is_stale, 0) AS is_stale,
                    {sal_expr} AS salience,
                    (julianday('now') - julianday(COALESCE(NULLIF(TRIM(last_hit), ''), waktu_dibuat))) AS usia_hari,
                    CASE
@@ -181,7 +183,7 @@ def terapkan_memory_decay(
                    END AS jeda_decay_hari
             FROM laci_arsip
             WHERE kode_proyek = ?
-              AND COALESCE(confidence, 0.7) > 0.25
+              AND COALESCE(confidence, 0.7) > 0.2
             """,
             (kode_proyek,),
         ).fetchall()
@@ -216,7 +218,7 @@ def terapkan_memory_decay(
                 conf_baru = max(0.2, round(conf_lama - 0.01, 2))
             if conf_baru >= conf_lama:
                 continue
-            is_stale_baru = 1 if conf_baru < 0.35 else 0
+            is_stale_baru = 1 if (int(r["is_stale"] or 0) == 1 or conf_baru < 0.35) else 0
             conn.execute(
                 """
                 UPDATE laci_arsip
@@ -1143,11 +1145,11 @@ def ekspor_memori_tim(
             "schema_version": 1,
             "kode_proyek": kode,
             "versi_ktp": int(row_ktp["versi_ktp"]),
-            "ringkasan_inti": row_ktp["ringkasan_inti"],
+            "ringkasan_inti": _RE_CREDENTIAL_REDACT.sub("[REDACTED_SECRET]", str(row_ktp["ringkasan_inti"] or "")),
             "arsip_solusi": [
                 {
-                    "tag_masalah": r["tag_masalah"],
-                    "solusi_paten": r["solusi_paten"],
+                    "tag_masalah": _RE_CREDENTIAL_REDACT.sub("[REDACTED_SECRET]", str(r["tag_masalah"] or "")),
+                    "solusi_paten": _RE_CREDENTIAL_REDACT.sub("[REDACTED_SECRET]", str(r["solusi_paten"] or "")),
                     "confidence": round(float(r["confidence"]), 2),
                 }
                 for r in rows_arsip
@@ -1189,11 +1191,30 @@ def ekspor_memori_tim(
                 target_dirs.append(dir_legacy)
 
         hasil_path: str | None = None
+        ws_res = ws.resolve()
         for d in target_dirs:
+            if d.is_symlink():
+                logger.warning("[Keamanan Tim] Menolak direktori symlink: %s", d)
+                continue
             d.mkdir(parents=True, exist_ok=True)
+            if not d.resolve().is_relative_to(ws_res):
+                logger.warning("[Keamanan Tim] Direktori target keluar dari workspace: %s", d)
+                continue
             tf = d / "team_memory.json"
+            if tf.is_symlink():
+                logger.warning("[Keamanan Tim] Menolak penulisan ke symlink: %s", tf)
+                continue
             if not (tf.is_file() and tf.read_text(encoding="utf-8", errors="ignore") == konten_json):
-                tf.write_text(konten_json, encoding="utf-8")
+                tmp_tf = d / f".team_memory.json.{os.getpid()}.tmp"
+                try:
+                    tmp_tf.write_text(konten_json, encoding="utf-8")
+                    os.replace(tmp_tf, tf)
+                except OSError:
+                    try:
+                        tmp_tf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
             if hasil_path is None:
                 hasil_path = str(tf)
         return hasil_path
@@ -1226,10 +1247,22 @@ def impor_memori_tim(
     ws = Path(str(path_workspace).strip())
     if not _path_workspace_diizinkan(ws):
         return hasil
-    file_tim = ws / ".karjimut" / "team_memory.json"
-    if not file_tim.is_file():
-        file_tim = ws / ".sleep-mcp" / "team_memory.json"
-    if not file_tim.is_file():
+    ws_res = ws.resolve()
+    file_tim: Path | None = None
+    for dname in (".karjimut", ".sleep-mcp"):
+        d_cand = ws / dname
+        if d_cand.is_symlink() or not d_cand.is_dir():
+            continue
+        fp_cand = d_cand / "team_memory.json"
+        if fp_cand.is_symlink() or not fp_cand.is_file():
+            continue
+        try:
+            if fp_cand.resolve().is_relative_to(ws_res):
+                file_tim = fp_cand
+                break
+        except OSError:
+            continue
+    if file_tim is None:
         return hasil
 
     try:
@@ -1280,13 +1313,41 @@ def impor_memori_tim(
             izinkan_aturan_tim = False
 
         kode = normalisasi_kode_proyek(kode_proyek)
-        ktp_tim_raw = normalisasi_spasi(bersihkan_injeksi_memori(str(data.get("ringkasan_inti") or "")))
+        # Cegah replay HMAC lintas-proyek ketika memakai KARJIMUT_TEAM_SECRET global
+        try:
+            kode_payload = normalisasi_kode_proyek(str(data.get("kode_proyek") or ""))
+        except ValueError:
+            kode_payload = ""
+        if kode_payload and kode_payload != kode:
+            hasil["security_status"] = "REJECTED_PROJECT_MISMATCH"
+            hasil["peringatan_keamanan"] = (
+                f"[Keamanan Tim] Impor team_memory.json DITOLAK: kode_proyek payload ('{kode_payload}') tidak cocok dengan proyek aktif ('{kode}')."
+            )
+            logger.warning("%s (%s)", hasil["peringatan_keamanan"], file_tim)
+            return hasil
+
+        ktp_tim_raw = normalisasi_spasi(
+            bersihkan_injeksi_memori(_RE_CREDENTIAL_REDACT.sub("[REDACTED_SECRET]", str(data.get("ringkasan_inti") or "")))
+        )
 
         # Sanitasi per-komponen KTP tim & penegakan Trust Boundary pada Aturan:
         ktp_tim = ""
         u_tim: dict[str, Any] = {"identitas": "", "stack": [], "struktur": [], "aturan": []}
         if ktp_tim_raw:
             u_tim = urai_ktp(ktp_tim_raw, kode)
+            u_tim["identitas"] = (
+                ""
+                if (_RE_PROMPT_INJECTION.search(u_tim["identitas"]) or _RE_CREDENTIAL_REDACT.search(u_tim["identitas"]))
+                else u_tim["identitas"]
+            )
+            u_tim["stack"] = [
+                st for st in u_tim["stack"]
+                if st and not _RE_PROMPT_INJECTION.search(st) and not _RE_CREDENTIAL_REDACT.search(st)
+            ]
+            u_tim["struktur"] = [
+                sr for sr in u_tim["struktur"]
+                if sr and not _RE_PROMPT_INJECTION.search(sr) and not _RE_CREDENTIAL_REDACT.search(sr)
+            ]
             aturan_aman = [
                 bersihkan_injeksi_memori(a)
                 for a in u_tim["aturan"]
@@ -1328,6 +1389,8 @@ def impor_memori_tim(
                     conf_tim = float(item.get("confidence", 0.7))
                 except (TypeError, ValueError):
                     conf_tim = 0.7
+                if hasil["security_status"] == "PARTIAL_UNSIGNED":
+                    conf_tim = min(0.5, max(0.1, conf_tim))
                 prov_tim = (
                     PROVENANCE_VERIFIED
                     if (hasil["security_status"] == "VERIFIED" and conf_tim >= 0.85)
@@ -1338,7 +1401,7 @@ def impor_memori_tim(
                         "id_arsip_target": None,
                         "tag_masalah": tag_str,
                         "solusi_paten": sol_str,
-                        "confidence": item.get("confidence", 0.7),
+                        "confidence": round(conf_tim, 2),
                         "provenance": prov_tim,
                     }
                 )
@@ -1386,6 +1449,21 @@ def impor_memori_tim(
                     ).fetchone()
                     if sudah_ada:
                         continue
+                    # Mode PARTIAL_UNSIGNED tidak boleh menimpa/meracuni solusi lokal yang sudah ada
+                    if hasil["security_status"] == "PARTIAL_UNSIGNED":
+                        tags_imp = set(normalisasi_tag(item_bersih["tag_masalah"]))
+                        tags_imp = (tags_imp - _TAG_GENERIK_DEDUP) or tags_imp
+                        bentrok = False
+                        for r_lok in conn.execute(
+                            "SELECT tag_masalah FROM laci_arsip WHERE kode_proyek = ?", (kode,)
+                        ).fetchall():
+                            tags_lok = set(normalisasi_tag(r_lok["tag_masalah"]))
+                            tags_lok = (tags_lok - _TAG_GENERIK_DEDUP) or tags_lok
+                            if len(tags_imp & tags_lok) >= MIN_TAG_OVERLAP or jaccard_similarity(tags_imp, tags_lok) >= JACCARD_THRESHOLD:
+                                bentrok = True
+                                break
+                        if bentrok:
+                            continue
                     res = simpan_arsip_deduplikasi(conn, kode, item_bersih, sync_vektor=False)
                     if res["aksi"] == "INSERT":
                         hasil["solusi_baru"] += 1

@@ -500,6 +500,33 @@ class SolusiTabMixin:
                     anchor="w",
                 ).pack(side="left", padx=(6, 0))
 
+            prov = str(item.get("provenance") or ("VERIFIED" if int(item.get("hit_count") or 0) >= 1 else "INFERRED")).upper()
+            ctk.CTkLabel(
+                bottom,
+                text="✓ Verified" if prov == "VERIFIED" else "Inferred",
+                font=ctk.CTkFont(size=10, weight="bold"),
+                fg_color="#D1FAE5" if prov == "VERIFIED" else "#E0F2FE",
+                text_color="#065F46" if prov == "VERIFIED" else "#075985",
+                corner_radius=6,
+                padx=6,
+                pady=2,
+                anchor="w",
+            ).pack(side="left", padx=(6, 0))
+
+            sal_val = float(item.get("salience") or 1.0)
+            if sal_val >= 1.25:
+                ctk.CTkLabel(
+                    bottom,
+                    text=f"★ {sal_val:.2f}x",
+                    font=ctk.CTkFont(size=10, weight="bold"),
+                    fg_color="#EDE9FE",
+                    text_color="#5B21B6",
+                    corner_radius=6,
+                    padx=6,
+                    pady=2,
+                    anchor="w",
+                ).pack(side="left", padx=(6, 0))
+
             btn_punish = ctk.CTkButton(
                 bottom,
                 text="👎 -0.15",

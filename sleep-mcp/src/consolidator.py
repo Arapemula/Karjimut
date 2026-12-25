@@ -217,7 +217,13 @@ def ambil_konteks(conn: sqlite3.Connection, kode_proyek: str, batch_ids: list[in
         "SELECT ringkasan_inti, versi_ktp FROM ktp_proyek WHERE kode_proyek = ?", (kode_proyek,)
     ).fetchone()
     arsip_rows = conn.execute(
-        "SELECT id, tag_masalah, solusi_paten FROM laci_arsip WHERE kode_proyek = ? ORDER BY id",
+        """
+        SELECT id, tag_masalah, solusi_paten
+        FROM laci_arsip
+        WHERE kode_proyek = ? AND COALESCE(is_stale, 0) = 0
+        ORDER BY COALESCE(confidence, 0.7) DESC, COALESCE(hit_count, 0) DESC, id DESC
+        LIMIT 60
+        """,
         (kode_proyek,),
     ).fetchall()
     placeholder = ",".join("?" for _ in batch_ids) or "NULL"

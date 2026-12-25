@@ -56,12 +56,14 @@ SYSTEM_PROMPT_KOMPRESI = (
 
 def susun_user_prompt(konteks: dict[str, Any]) -> str:
     """Menyusun prompt user: KTP saat ini, daftar ID & tag arsip, dan log batch (pra-filter & sanitasi prompt injection)."""
-    ktp = konteks.get("ktp_lama") or "(belum ada - proyek baru)"
+    ktp = sanitasi_pesan_error(str(konteks.get("ktp_lama") or "")) or "(belum ada - proyek baru)"
     arsip = konteks.get("arsip_eksisting") or []
-    daftar_arsip = "\n".join(f"- id={a['id']} | {a['tag_masalah']}" for a in arsip) or "(kosong)"
+    daftar_arsip = "\n".join(
+        f"- id={a['id']} | {sanitasi_pesan_error(str(a['tag_masalah']))}" for a in arsip
+    ) or "(kosong)"
     blok_log = []
     for log in konteks.get("log_batch") or []:
-        isi_aman = ringkas_stack_trace(log["isi_log"])[:MAX_CHARS_PER_LOG_PROMPT]
+        isi_aman = sanitasi_pesan_error(ringkas_stack_trace(log["isi_log"])[:MAX_CHARS_PER_LOG_PROMPT])
         isi_aman = _RE_PROMPT_BREAKOUT.sub(r"(\1)", isi_aman)
         blok_log.append(f"--- log #{log['id']} ({log.get('waktu_masuk', '')}) ---\n{isi_aman}")
     return (
@@ -89,7 +91,7 @@ def ekstrak_json(teks: str) -> dict[str, Any]:
 
 def validasi_output_distiller(data: dict[str, Any]) -> dict[str, Any]:
     """Validasi & normalisasi skema keluaran distiller."""
-    ktp = bersihkan_injeksi_memori(str(data.get("ktp_proyek_baru") or ""))
+    ktp = bersihkan_injeksi_memori(sanitasi_pesan_error(str(data.get("ktp_proyek_baru") or "")))
     if not isinstance(ktp, str) or not ktp.strip():
         raise ValueError("Field 'ktp_proyek_baru' kosong / tidak valid.")
     arsip_mentah = data.get("arsip_solusi") or []
@@ -99,7 +101,7 @@ def validasi_output_distiller(data: dict[str, Any]) -> dict[str, Any]:
     for item in arsip_mentah:
         if not isinstance(item, dict):
             continue
-        solusi = bersihkan_injeksi_memori(str(item.get("solusi_paten") or "").strip())
+        solusi = bersihkan_injeksi_memori(sanitasi_pesan_error(str(item.get("solusi_paten") or "").strip()))
         tag = item.get("tag_masalah") or ""
         tag_str = ", ".join(tag) if isinstance(tag, list) else str(tag)
         if not solusi or not normalisasi_tag(tag_str) or not layak_masuk_laci_arsip(solusi, tag_str):

@@ -214,7 +214,7 @@ def hapus_vektor_solusi(conn: Any, id_solusi: int) -> bool:
         return False
 
 
-def sinkron_vektor_laci_arsip(conn: Any, limit: int = 200) -> int:
+def sinkron_vektor_laci_arsip(conn: Any, limit: int = 200, kode_proyek: str | None = None) -> int:
     """Menyinkronkan baris laci_arsip yang belum memiliki embedding atau berbeda backend."""
     try:
         ada_tabel = conn.execute(
@@ -224,27 +224,32 @@ def sinkron_vektor_laci_arsip(conn: Any, limit: int = 200) -> int:
             return 0
 
         aktif_backend = get_active_embedding_backend()
+        proj_clause = " AND a.kode_proyek = ?" if kode_proyek else ""
+        params_main: tuple[Any, ...] = (aktif_backend, kode_proyek, int(limit)) if kode_proyek else (aktif_backend, int(limit))
+        params_fb: tuple[Any, ...] = (kode_proyek, int(limit)) if kode_proyek else (int(limit),)
         try:
             rows = conn.execute(
-                """
+                f"""
                 SELECT a.id, a.tag_masalah, a.solusi_paten
                 FROM laci_arsip a
                 LEFT JOIN laci_arsip_vec v ON a.id = v.id
-                WHERE v.id IS NULL OR a.embedding_backend IS NULL OR a.embedding_backend != ?
+                WHERE (v.id IS NULL OR a.embedding_backend IS NULL OR a.embedding_backend != ?){proj_clause}
+                ORDER BY a.id DESC
                 LIMIT ?
                 """,
-                (aktif_backend, int(limit)),
+                params_main,
             ).fetchall()
         except Exception:
             rows = conn.execute(
-                """
+                f"""
                 SELECT a.id, a.tag_masalah, a.solusi_paten
                 FROM laci_arsip a
                 LEFT JOIN laci_arsip_vec v ON a.id = v.id
-                WHERE v.id IS NULL
+                WHERE v.id IS NULL{proj_clause}
+                ORDER BY a.id DESC
                 LIMIT ?
                 """,
-                (int(limit),),
+                params_fb,
             ).fetchall()
 
         if not rows:

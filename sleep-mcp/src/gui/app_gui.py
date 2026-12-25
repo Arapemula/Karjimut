@@ -127,14 +127,21 @@ def kumpulkan_snapshot_gui(
 
         if search_query:
             solusi_rows = cari_solusi_fts_conn(conn, kode_proyek, search_query, limit=10)
+            for s in solusi_rows:
+                if s.get("superseded_by") and not s.get("superseded_by_id"):
+                    s["superseded_by_id"] = str(s["superseded_by"])
         else:
+            cols_laci = {str(c["name"]) for c in conn.execute("PRAGMA table_info(laci_arsip)").fetchall()}
+            prov_sel = "COALESCE(provenance, 'INFERRED') AS provenance" if "provenance" in cols_laci else "'INFERRED' AS provenance"
+            sal_sel = "COALESCE(salience, 1.0) AS salience" if "salience" in cols_laci else "1.0 AS salience"
             raw_solusi = conn.execute(
-                """
+                f"""
                 SELECT id, kode_proyek, tag_masalah, solusi_paten,
                        COALESCE(confidence, 0.7) AS confidence,
                        COALESCE(hit_count, 0) AS hit_count,
                        COALESCE(miss_count, 0) AS miss_count,
                        COALESCE(is_stale, 0) AS is_stale,
+                       {prov_sel}, {sal_sel},
                        COALESCE(catatan_evaluasi, '') AS catatan_evaluasi,
                        waktu_dibuat,
                        (SELECT GROUP_CONCAT(target_id, ', ') FROM relasi_solusi WHERE source_id = laci_arsip.id AND relasi = 'SUPERSEDED') AS supersedes_id,

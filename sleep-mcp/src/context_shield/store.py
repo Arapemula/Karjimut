@@ -10,7 +10,9 @@ v0.2.0:
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -143,10 +145,20 @@ _DDL: tuple[str, ...] = (
 
 
 def get_sidecar_db_path(workspace: Path, explicit_db: str | None = None) -> Path:
-    """Menentukan path database sidecar `.karjimut/workspace_index.db`."""
+    """Menentukan path database sidecar `.karjimut/workspace_index.db` (anti symlink/traversal)."""
     if explicit_db:
-        return Path(explicit_db).expanduser().resolve()
-    return workspace.resolve() / SIDECAR_DIR_NAME / SIDECAR_DB_NAME
+        p = Path(explicit_db).expanduser()
+        if p.is_symlink():
+            raise ValueError(f"Path sidecar database tidak boleh symlink: {p}")
+        return p.resolve()
+    ws_res = workspace.resolve()
+    sidecar_dir = ws_res / SIDECAR_DIR_NAME
+    if sidecar_dir.is_symlink():
+        raise ValueError(f"Direktori sidecar tidak boleh symlink: {sidecar_dir}")
+    db_file = sidecar_dir / SIDECAR_DB_NAME
+    if db_file.is_symlink():
+        raise ValueError(f"File sidecar database tidak boleh symlink: {db_file}")
+    return db_file
 
 
 def get_obs_log_dir(sidecar_db: Path) -> Path:
@@ -207,10 +219,22 @@ def init_sidecar_db(db_path: Path) -> Path:
     return db_path
 
 
+_sidecar_init_lock = threading.Lock()
+_sidecar_initialized: set[str] = set()
+
+
 @contextmanager
 def sidecar_conn(db_path: Path) -> Iterator[sqlite3.Connection]:
-    """Context manager koneksi sidecar WAL dengan auto-init."""
-    init_sidecar_db(db_path)
+    """Context manager koneksi sidecar WAL dengan auto-init ter-cache (cegah badai DDL per query)."""
+    if db_path.is_symlink() or db_path.parent.is_symlink():
+        raise ValueError(f"Path sidecar tidak boleh symlink: {db_path}")
+    key = os.path.normcase(str(db_path.resolve()))
+    with _sidecar_init_lock:
+        perlu_init = key not in _sidecar_initialized or not db_path.is_file()
+    if perlu_init:
+        init_sidecar_db(db_path)
+        with _sidecar_init_lock:
+            _sidecar_initialized.add(key)
     conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:

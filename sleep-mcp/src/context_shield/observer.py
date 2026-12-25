@@ -404,14 +404,16 @@ def store_raw_observation(
     log_dir = get_obs_log_dir(sidecar_db)
     raw_log_path = ""
     try:
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = log_dir / f"{obs_id}.log"
-        log_file.write_text(raw_clean, encoding="utf-8")
-        try:
-            raw_log_path = log_file.relative_to(ws).as_posix()
-        except ValueError:
-            # Jangan pernah membocorkan path absolut/username OS saat DB sidecar berada di folder temp
-            raw_log_path = f"logs/{log_file.name}"
+        if not sidecar_db.parent.is_symlink() and not log_dir.is_symlink():
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / f"{obs_id}.log"
+            if not log_file.is_symlink() and log_file.resolve().is_relative_to(log_dir.resolve()):
+                log_file.write_text(raw_clean, encoding="utf-8")
+                try:
+                    raw_log_path = log_file.relative_to(ws).as_posix()
+                except ValueError:
+                    # Jangan pernah membocorkan path absolut/username OS saat DB sidecar berada di folder temp
+                    raw_log_path = f"logs/{log_file.name}"
     except OSError:
         raw_log_path = ""
 
@@ -526,6 +528,20 @@ def run_and_observe(
     return result
 
 
+_RE_UNSAFE_QUANTIFIER = re.compile(r"\([^)]*[+*][^)]*\)[+*]|\{[0-9]+,[0-9]*\}\s*[+*]")
+
+
+def _compile_safe_grep(grep: str) -> re.Pattern[str]:
+    """Kompilasi pola grep tahan ReDoS; fallback ke literal bila terlalu panjang atau berisiko backtracking."""
+    raw = str(grep or "")
+    if len(raw) > 200 or _RE_UNSAFE_QUANTIFIER.search(raw):
+        return re.compile(re.escape(raw), re.I)
+    try:
+        return re.compile(raw, re.I)
+    except re.error:
+        return re.compile(re.escape(raw), re.I)
+
+
 def retrieve_observation(
     obs_id: str,
     workspace: str | Path,
@@ -553,10 +569,7 @@ def retrieve_observation(
     if s_idx <= e_idx:
         pattern: re.Pattern[str] | None = None
         if grep:
-            try:
-                pattern = re.compile(grep, re.I)
-            except re.error:
-                pattern = re.compile(re.escape(grep), re.I)
+            pattern = _compile_safe_grep(grep)
         for lineno in range(s_idx, e_idx + 1):
             text = all_lines[lineno - 1]
             if pattern is None or pattern.search(text):
