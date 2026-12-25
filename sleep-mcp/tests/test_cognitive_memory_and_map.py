@@ -580,6 +580,151 @@ class TestCognitiveMemoryAndMap(unittest.TestCase):
             self.assertEqual(p1, "VERIFIED")
             self.assertEqual(p2, "INFERRED")
 
+    # 8. Tes regresi perbaikan wiring: tech names bukan file drift, default KTP_MAX_TOKENS=1200,
+    #    pengingat nilai_solusi pada cari_laci_solusi, & validasi supersedes_id di LLM distiller
+    def test_wiring_fixes_tech_names_ktp_default_feedback_prompt_and_supersedes(self) -> None:
+        from src.config import get_settings
+        from src.llm_distiller import validasi_output_distiller
+        from src.self_healing import ekstrak_referensi_kode
+
+        # 1. Tech names bare (Node.js, Three.js, Next.js, discord.py) tidak boleh memicu false AST drift,
+        #    tetapi path eksplisit (src/three.js) dan file lokal (monster.js) tetap terdeteksi
+        frefs, _ = ekstrak_referensi_kode(
+            "Stack: Node.js, Three.js, Next.js, Vue.js, discord.py. Edit `src/three.js` dan `monster.js`."
+        )
+        self.assertEqual(frefs, ["src/three.js", "monster.js"])
+
+        # 2. Default KTP_MAX_TOKENS = 0 (Elastic Core, 0 aturan wajib terpotong); override eksplisit tetap berfungsi
+        old_ktp = os.environ.pop("KTP_MAX_TOKENS", None)
+        try:
+            self.assertEqual(get_settings().ktp_max_tokens, 0)
+            os.environ["KTP_MAX_TOKENS"] = "500"
+            self.assertEqual(get_settings().ktp_max_tokens, 500)
+        finally:
+            if old_ktp is None:
+                os.environ.pop("KTP_MAX_TOKENS", None)
+            else:
+                os.environ["KTP_MAX_TOKENS"] = old_ktp
+
+        # 3. cari_laci_solusi menyertakan pengingat eksplisit nilai_solusi ketika ada hasil
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                kode = resolve_proyek(conn, "wire-app", str(self.ws))
+                conn.execute(
+                    """
+                    INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, confidence, provenance)
+                    VALUES (88, ?, '#wal-lock', 'Aktifkan WAL mode dan busy_timeout=5000 pada SQLite.', 0.75, 'INFERRED')
+                    """,
+                    (kode,),
+                )
+        out = cari_laci_solusi("wire-app", "wal-lock sqlite", str(self.ws))
+        self.assertIn('nilai_solusi("wire-app", <id: 88>, berhasil=True/False)', out)
+
+        # 4. validasi_output_distiller menerima supersedes_id positif valid dan menolak bool/negatif/self-target
+        parsed = validasi_output_distiller(
+            {
+                "ktp_proyek_baru": "Proyek wire-app: API SQLite.",
+                "arsip_solusi": [
+                    {
+                        "id_arsip_target": None,
+                        "supersedes_id": 12,
+                        "tag_masalah": "#wal-lock, #sqlite",
+                        "solusi_paten": "Gunakan busy_timeout=5000 dan WAL mode pada SQLite.",
+                    },
+                    {
+                        "id_arsip_target": 15,
+                        "supersedes_id": 15,
+                        "tag_masalah": "#self-sup, #sqlite",
+                        "solusi_paten": "Hindari self-supersede pada transaksi SQLite.",
+                    },
+                    {
+                        "id_arsip_target": None,
+                        "supersedes_id": True,
+                        "tag_masalah": "#bool-sup, #sqlite",
+                        "solusi_paten": "Tolak boolean sebagai supersedes_id pada SQLite.",
+                    },
+                ],
+            }
+        )
+        self.assertEqual(parsed["arsip_solusi"][0].get("supersedes_id"), 12)
+        self.assertNotIn("supersedes_id", parsed["arsip_solusi"][1])
+        self.assertNotIn("supersedes_id", parsed["arsip_solusi"][2])
+        # Pastikan inf/-inf/float-non-integer/int>64-bit tidak memicu OverflowError atau truncasi diam-diam
+        parsed_bad = validasi_output_distiller(
+            {
+                "ktp_proyek_baru": "Proyek wire-app: API SQLite.",
+                "arsip_solusi": [
+                    {
+                        "id_arsip_target": float("inf"),
+                        "supersedes_id": float("-inf"),
+                        "tag_masalah": "#inf-check, #sqlite",
+                        "solusi_paten": "Tolak nilai infinity pada ID arsip SQLite.",
+                    },
+                    {
+                        "id_arsip_target": 12.9,
+                        "supersedes_id": 10**40,
+                        "tag_masalah": "#float-check, #sqlite",
+                        "solusi_paten": "Tolak float non-bulat dan integer overflow pada ID arsip SQLite.",
+                    },
+                ],
+            }
+        )
+        for bad_item in parsed_bad["arsip_solusi"]:
+            self.assertIsNone(bad_item["id_arsip_target"])
+            self.assertNotIn("supersedes_id", bad_item)
+
+        # 5. Tolak lintas-proyek, boolean, & ID fiktif pada supersedes_id / caused_by_id di simpan_arsip_deduplikasi
+        from src.memory_map import render_html_peta_memori
+
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                conn.execute(
+                    "INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, confidence) "
+                    "VALUES (901, 'other-proj', '#secret', 'Solusi proyek lain.', 0.8)"
+                )
+                r_leak = simpan_arsip_deduplikasi(
+                    conn,
+                    "wire-app",
+                    {
+                        "tag_masalah": "#iso-check, #pool-err",
+                        "solusi_paten": "Gunakan connection pooling dengan timeout 10 detik pada database.",
+                        "supersedes_id": 901,
+                        "caused_by_id": 99999,
+                    },
+                    sync_vektor=False,
+                )
+                self.assertEqual(r_leak["aksi"], "INSERT")
+                rels_leak = conn.execute("SELECT * FROM relasi_solusi").fetchall()
+                self.assertEqual(rels_leak, [])
+                r_ok = simpan_arsip_deduplikasi(
+                    conn,
+                    "wire-app",
+                    {
+                        "tag_masalah": "#retry-backoff, #deadlock",
+                        "solusi_paten": "Tambahkan exponential backoff 3x pada transaksi SQLite yang terkena deadlock.",
+                        "supersedes_id": 88,
+                    },
+                    sync_vektor=False,
+                )
+                self.assertEqual(r_ok["aksi"], "INSERT")
+                rels_ok = conn.execute("SELECT target_id, relasi FROM relasi_solusi").fetchall()
+                self.assertEqual([(r["target_id"], r["relasi"]) for r in rels_ok], [(88, "SUPERSEDED")])
+
+        # 6. Project name literal "__KARJIMUT_PAYLOAD__" tidak boleh membocorkan JSON ke <title>
+        h_evil = render_html_peta_memori(
+            {
+                "project": "__KARJIMUT_PAYLOAD__",
+                "generated_at": "2026-12-25 00:00 UTC",
+                "sidecar_available": False,
+                "stats": {"total_nodes": 1, "total_edges": 0},
+                "nodes": [{"id": "core:x", "type": "core", "status": "core", "label": "x", "title": "x", "summary": "ok", "stack": [], "struktur": [], "versi_ktp": 0, "jumlah_token": 0, "size": 28, "degree": 0}],
+                "edges": [],
+            }
+        )
+        title_part = h_evil.split("</title>")[0]
+        self.assertIn("__KARJIMUT_PAYLOAD__", title_part)
+        self.assertNotIn('"generated_at"', title_part)
+
 
 if __name__ == "__main__":
     unittest.main()

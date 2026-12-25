@@ -64,9 +64,10 @@ mcp = FastMCP(
         "Gunakan nama folder workspace aktif (lowercase kebab-case) sebagai `kode_proyek` dan path absolutnya sebagai `path_workspace`. "
         "1) Panggil `baca_ktp_proyek(kode_proyek, path_workspace)` secara OTOMATIS di awal sesi koding baru. "
         "2) Panggil `titip_catatan_kerja(kode_proyek, ringkasan_aksi, path_workspace)` secara OTOMATIS setiap selesai membuat fitur, mengedit kode, atau memperbaiki bug. "
-        "3) Panggil `cari_laci_solusi(kode_proyek, kata_kunci, path_workspace)` secara OTOMATIS setiap menemui error sebelum trial-and-error. "
-        "4) Panggil `nilai_solusi(kode_proyek, id_solusi, berhasil)` setelah mencoba solusi dari Laci Arsip. "
-        "5) Gunakan `inspeksi_konteks(mode, path_workspace, target)` secara opsional untuk Pre-Flight AST/blast-radius, tarik log observasi lossless, dead-end guard, atau audit AST drift."
+        "3) Panggil `cari_laci_solusi(kode_proyek, kata_kunci, path_workspace)` secara OTOMATIS sebelum investigasi bug/error atau mengubah area yang pernah bermasalah. "
+        "4) WAJIB panggil `nilai_solusi(kode_proyek, id_solusi, berhasil=True/False)` segera setelah solusi dari `cari_laci_solusi` dicoba atau diuji agar memori naik ke `VERIFIED` / turun bila gagal. "
+        "5) Panggil `inspeksi_konteks(mode='preflight', path_workspace, target=<file>)` sebelum edit/refactor file penting (otomatis membangun indeks AST sidecar & cek dead-end), dan `mode='dead_end', target='add'` saat suatu pendekatan debugging gagal. "
+        "Mode `get` membaca observasi yang direkam via CLI `karjimut shield exec -- <cmd>`."
     ),
 )
 
@@ -385,6 +386,10 @@ def cari_laci_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | No
                     f"{idx}. [ID #{item['id']} | {prov_label} | {item['tag_masalah']}{skor_info}]\n"
                     f"   Solusi: {item['solusi_paten']}{baris_drift}"
                 )
+            ids_str = "/".join(str(x["id"]) for x in hasil)
+            baris_hasil.append(
+                f"-> Panggil nilai_solusi(\"{kode}\", <id: {ids_str}>, berhasil=True/False) setelah solusi dicoba/diuji."
+            )
             respons = "\n".join(baris_hasil)
 
         token_aktual = hitung_token(respons)
@@ -676,9 +681,9 @@ def _normalisasi_rel_aman(ws_resolved: Path, raw_file: str, sidecar_db: Path, re
     name="inspeksi_konteks",
     description=(
         "Context Shield & Self-Healing hemat token (1 meta-tool, tanpa eksekusi shell). "
-        "mode='preflight' (peta AST, blast radius & dead-end untuk file `target`), "
-        "'get' (tarik baris lossless dari `obs_id`), 'dead_end' (`target`: list/add/resolve), "
-        "'drift' (audit kesesuaian memori vs kode AST), atau 'stats'."
+        "mode='preflight' (peta AST, blast radius & dead-end untuk file `target`; otomatis membuat sidecar indeks AST), "
+        "'get' (tarik baris lossless dari `obs_id` hasil CLI `karjimut shield exec -- <cmd>`), "
+        "'dead_end' (`target`: list/add/resolve), 'drift' (audit kesesuaian memori vs kode AST), atau 'stats'."
     ),
 )
 def inspeksi_konteks(

@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from .archive_manager import parse_id_solusi_aman
 from .config import Settings, get_settings, setup_logging
 from .fts_search import normalisasi_tag
 from .ktp_manager import local_rule_based_distiller
@@ -36,9 +37,11 @@ SYSTEM_PROMPT_CONSOLIDATOR = (
     "kata kunci/gejala error berhuruf kecil (format #kata-kunci). Jika masalah tersebut merujuk pada "
     "entri yang sudah ada di [Daftar ID & Tag Arsip Solusi Eksisting], isi atribut id_arsip_target "
     "dengan ID entri tersebut dan gunakan tag utama yang sama agar sistem dapat memperbarui catatan "
-    "lama tanpa duplikasi; jika masalah baru, isi id_arsip_target dengan null. Keluarkan hasil "
+    "lama tanpa duplikasi; jika masalah baru, isi id_arsip_target dengan null. "
+    "Bila solusi baru menggantikan pendekatan lama yang salah/usang pada daftar eksisting, isi supersedes_id "
+    "dengan ID entri lama tersebut (jika tidak, null). Keluarkan hasil "
     "semata-mata dalam format JSON valid dengan skema: {\"ktp_proyek_baru\": \"...\", \"arsip_solusi\": "
-    "[{\"id_arsip_target\": null, \"tag_masalah\": \"#tag1, #tag2, #tag3\", \"solusi_paten\": \"...\"}]}. "
+    "[{\"id_arsip_target\": null, \"supersedes_id\": null, \"tag_masalah\": \"#tag1, #tag2, #tag3\", \"solusi_paten\": \"...\"}]}. "
     "Panduan kualitas: kalimat pertama KTP wajib menjelaskan fungsi/tujuan proyek (jangan hanya mengulang "
     "nama proyek); buang teknologi, direktori, atau aturan yang menurut log terbaru sudah dihapus/diganti; "
     "pertahankan seluruh aturan wajib yang masih berlaku beserta kode inline/nama file penting."
@@ -101,12 +104,14 @@ def validasi_output_distiller(data: dict[str, Any]) -> dict[str, Any]:
         tag_str = ", ".join(tag) if isinstance(tag, list) else str(tag)
         if not solusi or not normalisasi_tag(tag_str) or not layak_masuk_laci_arsip(solusi, tag_str):
             continue
-        target = item.get("id_arsip_target")
-        try:
-            target = int(target) if target not in (None, "", "null") else None
-        except (TypeError, ValueError):
-            target = None
-        arsip.append({"id_arsip_target": target, "tag_masalah": tag_str, "solusi_paten": solusi})
+        target = parse_id_solusi_aman(item.get("id_arsip_target"))
+        sup_id = parse_id_solusi_aman(item.get("supersedes_id"))
+        if sup_id == target:
+            sup_id = None
+        entry: dict[str, Any] = {"id_arsip_target": target, "tag_masalah": tag_str, "solusi_paten": solusi}
+        if sup_id is not None:
+            entry["supersedes_id"] = sup_id
+        arsip.append(entry)
     return {"ktp_proyek_baru": normalisasi_spasi(ktp), "arsip_solusi": arsip}
 
 

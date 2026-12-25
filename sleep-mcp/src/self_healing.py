@@ -92,6 +92,24 @@ _GENERIC_BARE_FILES: frozenset[str] = frozenset(
         "lib.rs",
     }
 )
+# Nama runtime/framework/library populer berakhiran ekstensi kode (bukan file lokal) bila ditulis tanpa path folder
+_TECH_NAMES_NOT_FILES: frozenset[str] = frozenset(
+    {
+        "node.js", "three.js", "next.js", "nuxt.js", "vue.js", "react.js", "express.js",
+        "nest.js", "svelte.js", "astro.js", "angular.js", "alpine.js", "solid.js", "ember.js",
+        "backbone.js", "chart.js", "d3.js", "p5.js", "pixi.js", "babylon.js", "leaflet.js",
+        "moment.js", "day.js", "highlight.js", "prism.js", "pdf.js", "tone.js", "anime.js",
+        "gsap.js", "echarts.js", "plotly.js", "matter.js", "cannon.js", "rapier.js", "ammo.js",
+        "tween.js", "marked.js", "handlebars.js", "electron.js", "fastify.js", "koa.js",
+        "hapi.js", "deno.js", "bun.js", "vite.js", "rollup.js", "esbuild.js", "popper.js",
+        "tippy.js", "jquery.js", "tensorflow.js", "codemirror.js", "monaco.js", "discord.js",
+        "discord.py", "webgl.js", "webgpu.js", "typescript.js", "javascript.js", "ejs.js",
+        "pug.js", "lodash.js", "axios.js", "rxjs.js", "zustand.js", "redux.js", "tailwind.js",
+        "remix.js", "gatsby.js", "strapi.js", "prisma.js", "drizzle.js", "sequelize.js",
+        "mongoose.js", "typeorm.js", "cypress.js", "playwright.js", "jest.js", "vitest.js",
+        "mocha.js", "storybook.js",
+    }
+)
 
 _BUILTIN_OR_EXTERNAL_SYMBOLS: frozenset[str] = frozenset(
     {
@@ -348,7 +366,7 @@ def ekstrak_referensi_kode(teks: str) -> tuple[list[str], list[str]]:
         base_low = p_cand.name.lower()
         if base_low in _PLACEHOLDER_FILES:
             continue
-        if "/" not in cand and base_low in _GENERIC_BARE_FILES:
+        if "/" not in cand and (base_low in _GENERIC_BARE_FILES or base_low in _TECH_NAMES_NOT_FILES):
             continue
         if cand not in file_refs:
             file_refs.append(cand)

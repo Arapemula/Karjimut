@@ -461,6 +461,34 @@ def perbarui_log_pembelajaran(conn: sqlite3.Connection, kode_proyek: str) -> dic
         return {}
 
 
+_SQLITE_INT_MAX = 9_223_372_036_854_775_807
+
+
+def parse_id_solusi_aman(raw: Any) -> int | None:
+    """Mengubah nilai ID menjadi int positif 64-bit aman untuk SQLite (menolak bool, float non-bulat, NaN/Inf, overflow)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() == "null":
+            return None
+        if not s.isdigit():
+            return None
+        raw = s
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+    elif not isinstance(raw, int):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if val <= 0 or val > _SQLITE_INT_MAX:
+        return None
+    return val
+
+
 def simpan_arsip_deduplikasi(
     conn: sqlite3.Connection,
     kode_proyek: str,
@@ -517,6 +545,24 @@ def simpan_arsip_deduplikasi(
             "solusi_paten": solusi,
         }
 
+    def _catat_relasi_aman(source_id: int, target_raw: Any, relasi: str) -> None:
+        target_id = parse_id_solusi_aman(target_raw)
+        if target_id is None or target_id == source_id:
+            return
+        try:
+            ada = conn.execute(
+                "SELECT 1 FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
+                (target_id, kode_proyek),
+            ).fetchone()
+            if ada is None:
+                return
+            conn.execute(
+                "INSERT OR IGNORE INTO relasi_solusi (source_id, target_id, relasi) VALUES (?, ?, ?)",
+                (source_id, target_id, relasi),
+            )
+        except sqlite3.Error as exc:
+            logger.debug("Catat relasi %s dilewati: %s", relasi, exc)
+
     def _update(row: sqlite3.Row, alasan: str, skor: float | None = None, irisan: int | None = None) -> dict[str, Any]:
         if _apakah_usang(row):
             return _supersede_usang(row, f"auto_supersede_{alasan}")
@@ -535,15 +581,8 @@ def simpan_arsip_deduplikasi(
         if sync_vektor:
             simpan_vektor_solusi(conn, row_id, ", ".join(gabungan), solusi_gabungan)
 
-        supersedes_id = item.get("supersedes_id")
-        if supersedes_id and int(supersedes_id) != row_id:
-            try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO relasi_solusi (source_id, target_id, relasi) VALUES (?, ?, 'SUPERSEDED')",
-                    (row_id, int(supersedes_id)),
-                )
-            except sqlite3.Error as exc:
-                logger.debug("Catat relasi SUPERSEDED dilewati: %s", exc)
+        _catat_relasi_aman(row_id, item.get("supersedes_id"), "SUPERSEDED")
+        _catat_relasi_aman(row_id, item.get("caused_by_id"), "CAUSED_BY")
 
         return {
             "aksi": "UPDATE",
@@ -555,8 +594,8 @@ def simpan_arsip_deduplikasi(
             "solusi_paten": solusi_gabungan,
         }
 
-    target = item.get("id_arsip_target")
-    if target is not None:
+    target_int = parse_id_solusi_aman(item.get("id_arsip_target"))
+    if target_int is not None:
         row = conn.execute(
             """
             SELECT id, tag_masalah, solusi_paten,
@@ -565,7 +604,7 @@ def simpan_arsip_deduplikasi(
                    COALESCE(salience, 1.0) AS salience
             FROM laci_arsip WHERE id = ? AND kode_proyek = ?
             """,
-            (int(target), kode_proyek),
+            (target_int, kode_proyek),
         ).fetchone()
         if row is not None:
             return _update(row, "id_arsip_target")
@@ -619,25 +658,8 @@ def simpan_arsip_deduplikasi(
     if sync_vektor:
         simpan_vektor_solusi(conn, new_id, ", ".join(tags_baru), solusi)
 
-    supersedes_id = item.get("supersedes_id")
-    if supersedes_id:
-        try:
-            conn.execute(
-                "INSERT OR IGNORE INTO relasi_solusi (source_id, target_id, relasi) VALUES (?, ?, 'SUPERSEDED')",
-                (new_id, int(supersedes_id)),
-            )
-        except sqlite3.Error as exc:
-            logger.debug("Catat relasi SUPERSEDED dilewati: %s", exc)
-
-    caused_by_id = item.get("caused_by_id")
-    if caused_by_id:
-        try:
-            conn.execute(
-                "INSERT OR IGNORE INTO relasi_solusi (source_id, target_id, relasi) VALUES (?, ?, 'CAUSED_BY')",
-                (new_id, int(caused_by_id)),
-            )
-        except sqlite3.Error as exc:
-            logger.debug("Catat relasi CAUSED_BY dilewati: %s", exc)
+    _catat_relasi_aman(new_id, item.get("supersedes_id"), "SUPERSEDED")
+    _catat_relasi_aman(new_id, item.get("caused_by_id"), "CAUSED_BY")
 
     return {"aksi": "INSERT", "id": new_id, "alasan": "solusi baru", "tag_masalah": ", ".join(tags_baru)}
 
