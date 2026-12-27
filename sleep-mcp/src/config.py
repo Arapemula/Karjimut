@@ -214,6 +214,8 @@ class Settings:
     trust_unsigned_team_rules: bool = False
     ktp_max_rules: int = 0
     self_healing_enabled: bool = True
+    cross_project_search: bool = False
+    llm_max_output_tokens: int = 4096
 
     @property
     def llm_aktif(self) -> bool:
@@ -287,6 +289,8 @@ def get_settings() -> Settings:
         trust_unsigned_team_rules=_env_bool("KARJIMUT_TRUST_UNSIGNED_TEAM_RULES", False),
         ktp_max_rules=_env_int("KTP_MAX_RULES", 0, minimum=0),
         self_healing_enabled=_env_bool("KARJIMUT_SELF_HEALING", True),
+        cross_project_search=_env_bool("KARJIMUT_CROSS_PROJECT_SEARCH", False),
+        llm_max_output_tokens=_env_int("LLM_MAX_OUTPUT_TOKENS", 4096, minimum=512),
     )
 
 

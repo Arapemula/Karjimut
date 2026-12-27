@@ -8,6 +8,12 @@ from typing import Any
 
 from .db import normalisasi_kode_proyek
 from .fts_search import normalisasi_tag
+from .ktp_hygiene import (
+    bersihkan_struktur,
+    gabung_aturan_higienis,
+    pilih_identitas_aman,
+    rapikan_komponen_ktp,
+)
 from .log_parser import (
     _RE_AKSI_TEKNIS,
     _RE_ATURAN_KATA,
@@ -40,10 +46,10 @@ from .log_parser import (
     _tutup,
     bangun_tag_gejala,
     bersihkan_injeksi_memori,
+    bersihkan_klausa_efemeral,
     deteksi_direktori,
     deteksi_teknologi,
-    gabung_aturan,
-    layak_masuk_laci_arsip,
+    klasifikasi_entri_laci,
     pisahkan_noise,
 )
 from .tokenizer_utils import (
@@ -320,10 +326,13 @@ def local_rule_based_distiller(
                 continue
             if _RE_STRUKTUR_MARKER.match(k):
                 isi_struktur = _RE_STRUKTUR_MARKER.sub("", k)
-                struktur_entri.extend(deteksi_direktori(isi_struktur) or _split_item(isi_struktur))
+                kandidat_sr = deteksi_direktori(isi_struktur) or _split_item(isi_struktur)
+                sr_bersih, _ = bersihkan_struktur(kandidat_sr)
+                struktur_entri.extend(sr_bersih)
                 continue
             if _RE_IDENTITAS_MARKER.match(k) and not _RE_IDENTITAS_KATA.match(k):
-                identitas = _buang_hashtag(_RE_IDENTITAS_MARKER.sub("", k)).rstrip(".")
+                kandidat_id = _buang_hashtag(_RE_IDENTITAS_MARKER.sub("", k)).rstrip(".")
+                identitas = pilih_identitas_aman(identitas, kandidat_id, kode)
                 stack_entri.extend(deteksi_teknologi(k))
                 continue
             if _RE_SOLUSI_KATA.search(k) and not _RE_GAGAL.search(k):
@@ -334,8 +343,9 @@ def local_rule_based_distiller(
             if _RE_GAGAL.search(k):
                 continue
             if _RE_IDENTITAS_KATA.match(k):
-                identitas = _buang_hashtag(_RE_IDENTITAS_PREFIX.sub("", k)).rstrip(".")
-                identitas = identitas[:1].upper() + identitas[1:]
+                kandidat_id = _buang_hashtag(_RE_IDENTITAS_PREFIX.sub("", k)).rstrip(".")
+                kandidat_id = kandidat_id[:1].upper() + kandidat_id[1:]
+                identitas = pilih_identitas_aman(identitas, kandidat_id, kode)
                 stack_entri.extend(deteksi_teknologi(k))
                 continue
             if (
@@ -363,24 +373,34 @@ def local_rule_based_distiller(
         stack = _gabung_unik(stack, stack_entri)
         if stack_dihapus:
             stack = [s for s in stack if s.lower() not in stack_dihapus]
-        struktur = _gabung_unik(struktur, struktur_entri)
+        struktur, _ = bersihkan_struktur(_gabung_unik(struktur, struktur_entri))
 
         if solusi_kalimat:
             teks_gejala = " ".join(pending_teks + [isi])
             tags = bangun_tag_gejala(pending_hashtag + hashtags, pending_error + baris_error, teks_gejala)
             gabung_sol = " ".join(_buang_hashtag(s) for s in solusi_kalimat)
+            gabung_sol = bersihkan_klausa_efemeral(gabung_sol)
             batas_kal = 3 if "`" in gabung_sol else 2
             solusi = batasi_kalimat(gabung_sol, batas_kal)
             solusi = solusi[:1].upper() + solusi[1:] if solusi else solusi
-            id_target = None
-            for arsip in arsip_eksisting:
-                tag_lama = normalisasi_tag(arsip.get("tag_masalah", ""))
-                if tag_lama and tags and tag_lama[0] == tags[0]:
-                    id_target = int(arsip["id"])
-                    break
-            if solusi and layak_masuk_laci_arsip(solusi, tags):
+            entry_type = klasifikasi_entri_laci(solusi, tags) if solusi else None
+            if solusi and entry_type is not None:
+                id_target = None
+                for arsip in arsip_eksisting:
+                    arsip_type = str(arsip.get("entry_type") or "SOLUTION").upper()
+                    if arsip_type != entry_type:
+                        continue
+                    tag_lama = normalisasi_tag(arsip.get("tag_masalah", ""))
+                    if tag_lama and tags and tag_lama[0] == tags[0]:
+                        id_target = int(arsip["id"])
+                        break
                 arsip_solusi.append(
-                    {"id_arsip_target": id_target, "tag_masalah": ", ".join(tags), "solusi_paten": solusi}
+                    {
+                        "id_arsip_target": id_target,
+                        "tag_masalah": ", ".join(tags),
+                        "solusi_paten": solusi,
+                        "entry_type": entry_type,
+                    }
                 )
             pending_hashtag, pending_error, pending_teks = [], [], []
         elif entri_bug:
@@ -389,7 +409,10 @@ def local_rule_based_distiller(
             pending_teks.append(isi)
 
     aturan_lama_aktif = _hapus_aturan_usang(aturan_lama_aktif, aturan_dihapus)
-    aturan = gabung_aturan(aturan_lama_aktif, aturan_baru, max_aturan=_batas_aturan_aktif(max_tokens))
+    aturan, _ = gabung_aturan_higienis(
+        aturan_lama_aktif, aturan_baru, max_aturan=_batas_aturan_aktif(max_tokens)
+    )
+    struktur, _ = bersihkan_struktur(struktur)
     ktp_baru = susun_ktp_terbatas(kode, identitas, stack, struktur, aturan, max_tokens)
     return {"ktp_proyek_baru": ktp_baru, "arsip_solusi": arsip_solusi}
 
@@ -400,15 +423,48 @@ def terapkan_ktp_baru(
     teks_ktp: str,
     max_tokens: int | None = 0,
     simpan_snapshot: bool = True,
+    terapkan_higienitas: bool = True,
 ) -> dict[str, Any]:
     """UPSERT KTP: ringkasan lama -> ringkasan_sebelumnya, versi_ktp + 1, mendukung Elastic Core (max_tokens=0)."""
     teks_aman = bersihkan_injeksi_memori(teks_ktp)
-    teks, jumlah = enforce_hard_limit_ktp(teks_aman, max_tokens)
-    if not teks:
-        raise ValueError("KTP Proyek baru kosong setelah normalisasi.")
     row = conn.execute(
         "SELECT ringkasan_inti, versi_ktp FROM ktp_proyek WHERE kode_proyek = ?", (kode_proyek,)
     ).fetchone()
+    hygiene_stats: dict[str, Any] = {
+        "rules_merged": 0,
+        "changelog_dropped": 0,
+        "struktur_pruned": 0,
+        "struktur_pruned_items": [],
+        "polarity_conflicts": [],
+        "polarity_conflicts_count": 0,
+    }
+    if terapkan_higienitas and teks_aman and _RE_KTP_SECTION.search(teks_aman):
+        kode_norm = normalisasi_kode_proyek(kode_proyek)
+        ident_lama = ""
+        if row is not None and row["ringkasan_inti"]:
+            ident_lama = identitas_bermakna(urai_ktp(str(row["ringkasan_inti"]), kode_norm)["identitas"], kode_norm)
+        parsed = urai_ktp(teks_aman, kode_norm)
+        rapi = rapikan_komponen_ktp(
+            kode_norm,
+            parsed["identitas"],
+            parsed["stack"],
+            parsed["struktur"],
+            parsed["aturan"],
+            max_aturan=_batas_aturan_aktif(max_tokens),
+            identitas_lama=ident_lama,
+        )
+        hygiene_stats = rapi["stats"]
+        teks_aman = susun_ktp_terbatas(
+            kode_norm,
+            rapi["identitas"],
+            rapi["stack"],
+            rapi["struktur"],
+            rapi["aturan"],
+            max_tokens,
+        )
+    teks, jumlah = enforce_hard_limit_ktp(teks_aman, max_tokens)
+    if not teks:
+        raise ValueError("KTP Proyek baru kosong setelah normalisasi.")
     if row is None:
         conn.execute(
             """
@@ -445,7 +501,12 @@ def terapkan_ktp_baru(
                 (teks, jumlah, kode_proyek),
             )
         versi = int(row["versi_ktp"]) + 1
-    return {"ringkasan_inti": teks, "jumlah_token": jumlah, "versi_ktp": versi}
+    return {
+        "ringkasan_inti": teks,
+        "jumlah_token": jumlah,
+        "versi_ktp": versi,
+        "hygiene_stats": hygiene_stats,
+    }
 
 
 def rollback_ktp(conn: sqlite3.Connection, kode_proyek: str) -> dict[str, Any]:

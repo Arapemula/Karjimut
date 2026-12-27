@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 
 from .fts_search import normalisasi_tag
+from .ktp_hygiene import bersihkan_struktur, gabung_aturan_higienis
 from .tokenizer_utils import normalisasi_spasi, pecah_kalimat
 
 JACCARD_THRESHOLD = 0.5
@@ -99,20 +100,72 @@ _RE_PROMPT_BREAKOUT = re.compile(
 )
 _RE_STATUS_NON_SOLUSI = re.compile(
     r"^\s*(?:"
-    r"menjalankan\s+\d+\s+unit\s+test|"
+    r"menjalankan\s+\d+\s+(?:unit\s+test|suite\b)|"
     r"melakukan\s+audit\s+menyeluruh|"
+    r"menambal\s+\d+\s+temuan\s+audit|"
+    r"workspace\s+kosong\b.*?\bgit\s+clone\b|"
+    r"seluruh\s+perbaikan\b.*?\b(?:dirilis\s+ke\s+pypi|telah\s+dicommit|dipush)|"
     r"memperbarui\s+(?:readme\.md|dokumen|dokumentasi|changelog|official\s+site|halaman\s+utama|landing\s+page|tampilan\s+ui)|"
     r"pembersihan\s+temp\s+file\b"
     r")",
     re.I,
 )
+_RE_KLAUSA_EFEMERAL = re.compile(
+    r"(?:,\s*|\s+)(?:"
+    r"(?:lalu|serta|dan)\s+(?:push|dipush|di-push|commit|dicommit|di-commit|rilis|dirilis|di-rilis|diupgrade|di-upgrade)\b[^.?!]*|"
+    r"(?:lalu|serta|dan)\s+(?:memverifikasi|verifikasi)\s+(?:0\s+error|visual\s+via|url\s+raw|\d+/\d+\s+tes)[^.?!]*|"
+    r"yang\s+lulus\s+\d+/\d+\s+(?:unit\s+)?test[^.?!]*|"
+    r"lulus\s+\d+/\d+\s+(?:unit\s+)?test[^.?!]*|"
+    r"dengan\s+\d+/\d+\s+(?:unit\s+)?test\s+lulus[^.?!]*|"
+    r"push\s+(?:commit\s+[0-9a-f]{6,}\s+)?ke\s+(?:origin|karjimut|kedua\s+remote)[^.?!]*|"
+    r"dirilis\s+ke\s+pypi\s+v?\d+\.\d+(?:\.\d+)?(?:\s*\([^)]*\))?[^.?!]*"
+    r")(?=[.?!]|$)",
+    re.I,
+)
+_RE_PURE_EPHEMERAL_LOG = re.compile(
+    r"^\s*(?:"
+    r"(?:git\s+)?(?:clone|push|pull|fetch|checkout|merge|cherry-pick)\b|"
+    r"bump\s+version\b|"
+    r"rilis\s+v?\d+\.\d+|"
+    r"release\s+v?\d+\.\d+|"
+    r"pushed?\s+(?:commit|to)\b|"
+    r"menjalankan\s+\d+\s+(?:suite|unit\s+test)|"
+    r"menambal\s+\d+\s+temuan\s+audit"
+    r")",
+    re.I,
+)
 _RE_INDIKATOR_MEKANISME = re.compile(
-    r"\b(?:dengan|via|melalui|gunakan|menggunakan|memakai|pada|ke|untuk\s+mencegah|agar|"
+    r"\b(?:via|melalui|gunakan|menggunakan|memakai|"
     r"tambahkan|menambahkan|tingkatkan|meningkatkan|atur|mengatur|ubah|mengubah|"
     r"aktifkan|mengaktifkan|ganti|mengganti|jalankan|menjalankan|terapkan|menerapkan|"
-    r"perbarui|memperbarui|konfigurasi|parameter|header|middleware|pragma|lock|locking|"
-    r"pool|timeout|token|cookie|alembic|port|script|indeks|index|cache|query|schema)\b|"
-    r"[=()_/\\]",
+    r"perbarui|memperbarui|pasang|memasang|pisahkan|memisahkan|pindahkan|memindahkan|"
+    r"kembalikan|mengembalikan|rampingkan|merampingkan|desain|mendesain|blokir|memblokir|"
+    r"konfigurasi|parameter|header|middleware|pragma|lock|locking|wal|hmac|signature|"
+    r"pool|timeout|token|cookie|alembic|port|script|indeks|index|cache|query|schema|skema|"
+    r"kolom|tabel|validasi|sanitasi|redaksi|fallback|rollback|transaksi|ast|regex|encoding|"
+    r"sqlite|postgres\w*|mysql|redis|cors|jwt|oauth2?|env|backoff|async|webhook|endpoint|"
+    r"module|modul|package|wheel|shim|re-?export|sidecar|fts5|vector|vektor|rrf|helper|"
+    r"docker|nginx|fastapi|sqlalchemy|pydantic|celery|git\s+(?:worktree|rev-parse|log)|"
+    r"default|policy|salience|provenance|decay|ebbinghaus|pagerank|preflight|observer)\b|"
+    r"`[^`]+`|\b[A-Za-z_][A-Za-z0-9_]*\([^)]*\)|\b[A-Za-z_][A-Za-z0-9_]*=\S+",
+    re.I,
+)
+_RE_SINYAL_SOLUSI_BUG = re.compile(
+    r"\b(?:error|errors|exception|bug|bugs|crash|timeout|timed?\s+out|refused|locked|deadlock|"
+    r"leak|overflow\w*|nan|inf|cors|401|403|404|500|502|503|expired|kadaluarsa|kedaluwarsa|"
+    r"gagal|fail(?:ed|ure)?|fix(?:ed)?|perbaiki|memperbaiki|diperbaiki|atasi|mengatasi|diatasi|"
+    r"cegah|mencegah|race\s+condition|false\s+positive|collision|traversal|redos|xss|injeksi|"
+    r"injection|truncat\w*|terpotong|workaround|troubleshoot|resolved?|patched?|solved?|"
+    r"menutup\s+(?:celah|crash|bug|redaksi)|menghapus\s+double-?counting|menangani|"
+    r"pool_pre_ping|allow_origins|invalidkey|multiple\s+heads?|circular\s+import|"
+    r"no\s+module\s+named|permission\s+denied|port\s+in\s+use|database\s+is\s+locked)\b",
+    re.I,
+)
+_RE_SINYAL_KEPUTUSAN = re.compile(
+    r"\b(?:arsitektur|desain|mendesain|memisahkan|memindahkan|mengembalikan\s+default|"
+    r"menambahkan\s+(?:add-?on|fitur|modul|kolom|badge|mode|helper)|menerapkan\s+\d+\s+upgrade|"
+    r"merampingkan|single-?source|shim|re-?export|elastic\s+core|read-?only|layout|"
+    r"visual\s+map|memory\s+map|keputusan|decision|strategi|migrasi|skema|schema)\b",
     re.I,
 )
 _TAG_NON_SOLUSI: frozenset[str] = frozenset(
@@ -121,6 +174,18 @@ _TAG_NON_SOLUSI: frozenset[str] = frozenset(
         "#zero-error", "#verifikasi-lengkap",
         "#system-maintenance", "#cleanup-temp",
         "#official-site", "#ui-overhaul", "#landing-page", "#redesign",
+        "#release", "#release-ready", "#pypi", "#push", "#clone", "#readme", "#marketing",
+    }
+)
+_TAG_SINYAL_BUG: frozenset[str] = frozenset(
+    {
+        "#bugfix", "#bug-fix", "#cors", "#cors-policy", "#timeout", "#koneksi-db",
+        "#jwt", "#jwt-auth", "#token-expired", "#unauthorized", "#alembic", "#migrasi",
+        "#multiple-heads", "#import-error", "#circular-import", "#port-in-use",
+        "#permission-denied", "#database-locked", "#encoding", "#null-reference",
+        "#not-found", "#internal-server-error", "#query-lambat", "#connection-refused",
+        "#overflow-guard", "#security", "#secret-redaction", "#self-healing",
+        "#preflight-header", "#env-config",
     }
 )
 _TAG_GENERIK_DEDUP: frozenset[str] = frozenset(
@@ -178,7 +243,7 @@ _RE_HAPUS_STACK = re.compile(
 
 STOPWORDS_ATURAN = {
     "yang", "dan", "di", "ke", "dari", "untuk", "pada", "dengan", "ini", "itu", "setiap", "semua",
-    "wajib", "harus", "selalu", "the", "a", "an", "of", "to", "in",
+    "the", "a", "an", "of", "to", "in",
 }
 
 KAMUS_TEKNOLOGI: tuple[tuple[re.Pattern[str], str], ...] = tuple(
@@ -288,20 +353,60 @@ def _split_item(teks: str) -> list[str]:
     ]
 
 
-def layak_masuk_laci_arsip(solusi: str, tag_masalah: str | Iterable[str] = "") -> bool:
-    """Quality gate Laci Arsip: menolak log status/maintenance rutin dan kalimat tanpa mekanisme teknis."""
-    teks = normalisasi_spasi(_buang_hashtag(str(solusi or "")))
-    if not teks or len(teks) < 18 or len(teks.split()) < 4:
-        return False
-    if _RE_PROMPT_INJECTION.search(teks) or _RE_STATUS_NON_SOLUSI.search(teks):
-        return False
+def bersihkan_klausa_efemeral(teks: str) -> str:
+    """Memangkas klausa status efemeral (push commit, jumlah test lulus, rilis PyPI) tanpa membuang inti teknis."""
+    raw = normalisasi_spasi(str(teks or ""))
+    if not raw:
+        return ""
+    dibersihkan = _RE_KLAUSA_EFEMERAL.sub("", raw)
+    dibersihkan = normalisasi_spasi(dibersihkan).strip(" ,;-")
+    if dibersihkan and dibersihkan[-1] not in ".!?`)":
+        dibersihkan += "."
+    return dibersihkan
+
+
+def adalah_noise_efemeral(solusi: str, tag_masalah: str | Iterable[str] = "") -> bool:
+    """True bila catatan murni berupa status git/rilis/CI/audit tanpa isi teknis yang dapat dipakai ulang."""
+    teks_awal = normalisasi_spasi(_buang_hashtag(str(solusi or "")))
+    if not teks_awal or len(teks_awal) < 18 or len(teks_awal.split()) < 4:
+        return True
+    if _RE_PROMPT_INJECTION.search(teks_awal) or _RE_STATUS_NON_SOLUSI.search(teks_awal):
+        return True
+    if _RE_PURE_EPHEMERAL_LOG.search(teks_awal):
+        return True
     tags = set(normalisasi_tag(tag_masalah))
     tags_spesifik = tags - _TAG_GENERIK_DEDUP
     if tags_spesifik and tags_spesifik <= _TAG_NON_SOLUSI:
-        return False
-    if not _RE_INDIKATOR_MEKANISME.search(teks):
-        return False
-    return True
+        return True
+    teks_inti = bersihkan_klausa_efemeral(teks_awal)
+    if not teks_inti or len(teks_inti) < 18 or len(teks_inti.split()) < 4:
+        return True
+    if _RE_NARASI_CHANGELOG.search(teks_inti) and not _RE_SINYAL_SOLUSI_BUG.search(teks_inti):
+        return True
+    if not _RE_INDIKATOR_MEKANISME.search(teks_inti):
+        return True
+    return False
+
+
+def klasifikasi_entri_laci(
+    solusi: str, tag_masalah: str | Iterable[str] = ""
+) -> Literal["SOLUTION", "DECISION"] | None:
+    """Gate dua tahap Lapis 2: tolak noise efemeral, lalu pisahkan `SOLUTION` (bug fix) vs `DECISION` (konteks tugas)."""
+    if adalah_noise_efemeral(solusi, tag_masalah):
+        return None
+    teks_inti = bersihkan_klausa_efemeral(_buang_hashtag(str(solusi or "")))
+    tags = set(normalisasi_tag(tag_masalah))
+    if _RE_SINYAL_SOLUSI_BUG.search(teks_inti) or bool(tags & _TAG_SINYAL_BUG):
+        return "SOLUTION"
+    if _RE_SINYAL_KEPUTUSAN.search(teks_inti):
+        return "DECISION"
+    # Default aman untuk mekanisme teknis konkret (mis. snippet konfigurasi/middleware/query)
+    return "SOLUTION"
+
+
+def layak_masuk_laci_arsip(solusi: str, tag_masalah: str | Iterable[str] = "") -> bool:
+    """Quality gate Laci Arsip (wrapper kompatibel mundur di atas `klasifikasi_entri_laci`)."""
+    return klasifikasi_entri_laci(solusi, tag_masalah) is not None
 
 
 def _camel_ke_kebab(nama: str) -> str:
@@ -395,9 +500,11 @@ def deteksi_teknologi(teks: str) -> list[str]:
 
 
 def deteksi_direktori(teks: str) -> list[str]:
-    """Ekstraksi direktori inti (maks. kedalaman 2) dari kalimat milestone."""
+    """Ekstraksi direktori inti (maks. kedalaman 2) dari kalimat milestone (bebas git ref/URL)."""
+    # Buang URL terlebih dahulu agar org GitHub (mis. github.com/Arapemula/Karjimut) tidak tertangkap sebagai folder
+    teks_tanpa_url = re.sub(r"https?://\S+|git@\S+", " ", str(teks or ""))
     hasil: list[str] = []
-    for m in _RE_DIR.finditer(teks):
+    for m in _RE_DIR.finditer(teks_tanpa_url):
         bagian_dir, sisa = m.group(1), m.group(2)
         segmen = [s for s in bagian_dir.split("/") if s]
         if not segmen:
@@ -413,7 +520,8 @@ def deteksi_direktori(teks: str) -> list[str]:
             continue
         if direktori not in hasil:
             hasil.append(direktori)
-    return hasil
+    bersih, _ = bersihkan_struktur(hasil)
+    return bersih
 
 
 def jaccard_similarity(set_a: set[str], set_b: set[str]) -> float:
@@ -499,29 +607,9 @@ def gabung_aturan(
     aturan_baru: list[str],
     max_aturan: int | None = None,
 ) -> list[str]:
-    """Incremental merge aturan: aturan lama dipertahankan, aturan baru yang mirip
-    (Jaccard kata >= 0.55) menggantikan versi lamanya di posisi yang sama,
-    dan narasi changelog/milestone disaring agar KTP tidak membengkak."""
-    hasil = [a for a in aturan_lama if a and not _RE_NARASI_CHANGELOG.search(a)]
-    for baru in aturan_baru:
-        if not baru or _RE_NARASI_CHANGELOG.search(baru):
-            continue
-        kunci_baru = _kata_kunci_aturan(baru)
-        indeks_mirip = -1
-        for i, lama in enumerate(hasil):
-            kunci_lama = _kata_kunci_aturan(lama)
-            if kunci_baru and kunci_lama and (
-                jaccard_similarity(kunci_baru, kunci_lama) >= 0.55 or kunci_baru <= kunci_lama
-            ):
-                indeks_mirip = i
-                break
-        if indeks_mirip >= 0:
-            hasil[indeks_mirip] = baru
-        else:
-            hasil.append(baru)
+    """Incremental merge aturan (polarity-safe bidirectional subsumption & self-dedup)."""
     batas = _batas_aturan_aktif() if max_aturan is None else max(0, int(max_aturan))
-    if batas > 0 and len(hasil) > batas:
-        hasil = hasil[-batas:]
+    hasil, _ = gabung_aturan_higienis(aturan_lama, aturan_baru, max_aturan=batas)
     return hasil
 
 

@@ -22,7 +22,13 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .archive_manager import _path_workspace_diizinkan, normalisasi_salience, parse_id_solusi_aman
+from .archive_manager import (
+    ENTRY_TYPE_DECISION,
+    _path_workspace_diizinkan,
+    normalisasi_entry_type,
+    normalisasi_salience,
+    parse_id_solusi_aman,
+)
 
 from .config import (
     AKTIVITAS_READ_KTP,
@@ -43,6 +49,7 @@ from .consolidator import (
 from .db import (
     catat_metrik,
     koneksi,
+    laci_capabilities,
     normalisasi_kode_proyek,
     pastikan_db,
     resolve_proyek,
@@ -50,6 +57,8 @@ from .db import (
 )
 from .fts_search import cari_solusi_fts_conn
 from .idle_watcher import IdleWatcherDaemon
+from .ktp_hygiene import deteksi_konflik_polaritas, format_ringkas_konflik_polaritas
+from .ktp_manager import urai_ktp
 from .log_parser import bersihkan_injeksi_memori, normalisasi_spasi, sanitasi_pesan_error
 from .self_healing import audit_drift_memori
 from .tokenizer_utils import hitung_token
@@ -199,6 +208,9 @@ def baca_ktp_proyek(kode_proyek: str, path_workspace: str | None = None) -> str:
                     tail_parts.append(f"[Hot-Buffer Pending ({total_pending} catatan): {cuplikan}]")
                 if drift_notice:
                     tail_parts.append(f"[AST Drift Notice: {drift_notice}]")
+                konflik_ktp = deteksi_konflik_polaritas(urai_ktp(str(ktp_row["ringkasan_inti"]), kode)["aturan"])
+                if konflik_ktp and "konflik polaritas" not in drift_notice.lower():
+                    tail_parts.append(f"[KTP Hygiene Notice: {format_ringkas_konflik_polaritas(konflik_ktp)}]")
                 respons = f"[KTP Proyek: {kode}]\n{ktp_row['ringkasan_inti']}\n" + "\n".join(tail_parts)
             if peringatan_tim:
                 respons += f"\n{peringatan_tim}"
@@ -332,11 +344,17 @@ def titip_catatan_kerja(
     name="cari_laci_solusi",
     description=(
         "Panggil otomatis saat menemui error terminal, kegagalan build/test, atau exception. "
-        "Mencari solusi teruji di Laci Arsip (Lapis 2, Hybrid BM25 + Vector RRF) sebelum trial-and-error."
+        "Mencari solusi teruji (SOLUTION) & konteks keputusan teknis (DECISION) di Laci Arsip (Lapis 2, Hybrid BM25 + Vector RRF). "
+        "Secara default terisolasi pada proyek aktif; set `cari_eksternal=True` bila ingin opt-in pencarian proyek lokal lain."
     ),
 )
-def cari_laci_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | None = None) -> str:
-    """Mencari solusi paten relevan di Laci Arsip menggunakan FTS5 BM25 (maks. 3 hasil)."""
+def cari_laci_solusi(
+    kode_proyek: str,
+    kata_kunci: str,
+    path_workspace: str | None = None,
+    cari_eksternal: bool | None = None,
+) -> str:
+    """Mencari solusi paten & konteks keputusan relevan di Laci Arsip (maks. 3 hasil, opt-in lintas proyek)."""
     settings = get_settings()
     try:
         normalisasi_kode_proyek(kode_proyek)
@@ -347,21 +365,32 @@ def cari_laci_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | No
     if not query:
         return "[Karjimut Laci Solusi] Kata kunci pencarian kosong."
 
+    efektif_eksternal = settings.cross_project_search if cari_eksternal is None else bool(cari_eksternal)
+
     with koneksi(settings.db_path) as conn:
         with transaksi(conn):
             kode = resolve_proyek(conn, kode_proyek, path_workspace)
-        hasil = cari_solusi_fts_conn(conn, kode_proyek=kode, kata_kunci=query, limit=3)
+        hasil = cari_solusi_fts_conn(
+            conn, kode_proyek=kode, kata_kunci=query, limit=3, cari_eksternal=efektif_eksternal
+        )
 
         if not hasil:
+            hint_eksternal = (
+                " (Pencarian lintas proyek nonaktif secara default; gunakan cari_eksternal=True atau "
+                "KARJIMUT_CROSS_PROJECT_SEARCH=true untuk mencari di proyek lokal lain.)"
+                if not efektif_eksternal
+                else ""
+            )
             respons = (
                 f"[Karjimut Laci Solusi: '{kode}'] Tidak ditemukan solusi relevan untuk kata kunci: '{query}'. "
-                f"Silakan investigasi mandiri dan titipkan solusinya setelah berhasil."
+                f"Silakan investigasi mandiri dan titipkan solusinya setelah berhasil.{hint_eksternal}"
             )
         else:
             baris_hasil: list[str] = [
-                f"[Karjimut Laci Solusi: '{kode}' | Ditemukan {len(hasil)} solusi relevan]"
+                f"[Karjimut Laci Solusi: '{kode}' | Ditemukan {len(hasil)} entri relevan]"
             ]
             for idx, item in enumerate(hasil, 1):
+                entry_type = normalisasi_entry_type(item.get("entry_type"))
                 info_parts = []
                 if item.get("skor_bm25") is not None:
                     info_parts.append(f"BM25: {item['skor_bm25']}")
@@ -369,28 +398,35 @@ def cari_laci_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | No
                     info_parts.append(f"VecDist: {item['skor_jarak_vektor']}")
                 if item.get("skor_rrf") is not None:
                     info_parts.append(f"RRF: {item['skor_rrf']}")
-                conf_val = item.get("confidence", 0.7)
-                info_parts.append(f"Conf: {conf_val}")
-                sal_val = normalisasi_salience(item.get("salience"), 1.0)
-                if sal_val >= 1.25:
-                    info_parts.append(f"Sal: {sal_val:.2f}")
-                prov_label = str(
-                    item.get("provenance")
-                    or ("VERIFIED" if int(item.get("hit_count") or 0) >= 1 else "INFERRED")
-                ).upper()
+                if entry_type == ENTRY_TYPE_DECISION:
+                    badge_type = "DECISION"
+                else:
+                    conf_val = item.get("confidence", 0.7)
+                    info_parts.append(f"Conf: {conf_val}")
+                    sal_val = normalisasi_salience(item.get("salience"), 1.0)
+                    if sal_val >= 1.25:
+                        info_parts.append(f"Sal: {sal_val:.2f}")
+                    prov_label = str(
+                        item.get("provenance")
+                        or ("VERIFIED" if int(item.get("hit_count") or 0) >= 1 else "INFERRED")
+                    ).upper()
+                    badge_type = prov_label
                 skor_info = f" | {', '.join(info_parts)}" if info_parts else ""
                 cat_ev = str(item.get("catatan_evaluasi") or "")
                 baris_drift = ""
                 if "[AST_DRIFT]" in cat_ev or "[AST_MOVED]" in cat_ev:
                     baris_drift = f"\n   Peringatan: {cat_ev}"
                 baris_hasil.append(
-                    f"{idx}. [ID #{item['id']} | {prov_label} | {item['tag_masalah']}{skor_info}]\n"
+                    f"{idx}. [ID #{item['id']} | {badge_type} | {item['tag_masalah']}{skor_info}]\n"
                     f"   Solusi: {item['solusi_paten']}{baris_drift}"
                 )
             id_lokal_valid = [
                 str(x["id"])
                 for x in hasil
-                if int(x.get("id") or 0) > 0 and not x.get("lintas_proyek") and not x.get("hot_buffer")
+                if int(x.get("id") or 0) > 0
+                and not x.get("lintas_proyek")
+                and not x.get("hot_buffer")
+                and normalisasi_entry_type(x.get("entry_type")) != ENTRY_TYPE_DECISION
             ]
             if id_lokal_valid:
                 ids_str = "/".join(id_lokal_valid)
@@ -462,16 +498,27 @@ def nilai_solusi(
     with koneksi(settings.db_path) as conn:
         with transaksi(conn):
             kode = resolve_proyek(conn, kode_proyek, path_workspace)
+            caps_ns = laci_capabilities(conn)
+            et_sel_ns = (
+                "COALESCE(entry_type, 'SOLUTION') AS entry_type"
+                if caps_ns["has_entry_type"]
+                else "'SOLUTION' AS entry_type"
+            )
             row = conn.execute(
-                "SELECT id, tag_masalah, solusi_paten, confidence, hit_count, miss_count, "
-                "COALESCE(catatan_evaluasi, '') AS catatan_evaluasi, "
-                "COALESCE(provenance, 'INFERRED') AS provenance, "
-                "COALESCE(salience, 1.0) AS salience "
-                "FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
+                f"SELECT id, tag_masalah, solusi_paten, confidence, hit_count, miss_count, "
+                f"COALESCE(catatan_evaluasi, '') AS catatan_evaluasi, "
+                f"COALESCE(provenance, 'INFERRED') AS provenance, "
+                f"COALESCE(salience, 1.0) AS salience, {et_sel_ns} "
+                f"FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
                 (solusi_id_int, kode),
             ).fetchone()
             if row is None:
                 return f"[Karjimut Feedback] Solusi #{solusi_id_int} tidak ditemukan pada proyek '{kode}'."
+            if normalisasi_entry_type(row["entry_type"]) == ENTRY_TYPE_DECISION:
+                return (
+                    f"[Karjimut Feedback #{solusi_id_int}] Entri ini bertipe DECISION (konteks teknis), "
+                    f"bukan solusi bug; confidence dan hit_count tidak diubah."
+                )
 
             conf_lama = float(row["confidence"] if row["confidence"] is not None else 0.7)
             hit_lama = int(row["hit_count"] or 0)
@@ -924,12 +971,18 @@ def simpan_catatan_kerja(
     )
 
 
-def cari_solusi(kode_proyek: str, kata_kunci: str, path_workspace: str | None = None) -> str:
+def cari_solusi(
+    kode_proyek: str,
+    kata_kunci: str,
+    path_workspace: str | None = None,
+    cari_eksternal: bool | None = None,
+) -> str:
     """Customer-friendly alias untuk mencari solusi paten di Bank Solusi."""
     return cari_laci_solusi(
         kode_proyek=kode_proyek,
         kata_kunci=kata_kunci,
         path_workspace=path_workspace,
+        cari_eksternal=cari_eksternal,
     )
 
 

@@ -9,22 +9,35 @@ Dipakai oleh Aplikasi Desktop (CustomTkinter) untuk:
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from .archive_manager import (
+    ENTRY_TYPE_SOLUTION,
+    ambil_team_secret,
+    ekspor_memori_tim,
+    normalisasi_entry_type,
+)
 from .config import (
     AKTIVITAS_READ_KTP,
     AKTIVITAS_SEARCH_SOLUSI,
     AKTIVITAS_SLEEP,
     AKTIVITAS_WRITE_LOG,
     STATUS_PROCESSING,
+    get_settings,
     setup_logging,
 )
-from .consolidator import ekspor_memori_tim, terapkan_ktp_baru
-from .db import normalisasi_kode_proyek, transaksi
+from .consolidator import terapkan_ktp_baru
+from .db import koneksi, laci_capabilities, normalisasi_kode_proyek, transaksi
 from .fts_search import normalisasi_tag
+from .ktp_hygiene import format_ringkas_konflik_polaritas, rapikan_komponen_ktp
+from .ktp_manager import susun_ktp_terbatas, urai_ktp
+from .log_parser import _batas_aturan_aktif, bersihkan_klausa_efemeral, klasifikasi_entri_laci
 from .self_healing import _bersihkan_catatan_ast
-from .tokenizer_utils import batasi_kalimat
+from .tokenizer_utils import batasi_kalimat, normalisasi_spasi
 
 logger = setup_logging("sleep_mcp.services")
 
@@ -250,10 +263,16 @@ def hapus_solusi(conn: sqlite3.Connection, kode_proyek: str, solusi_id: int) -> 
 
 
 def hitung_self_assessment_proyek(conn: sqlite3.Connection, kode_proyek: str) -> dict[str, Any]:
-    """Menghitung metrik evaluasi pembelajaran mandiri untuk tab Dashboard GUI."""
+    """Menghitung metrik evaluasi pembelajaran mandiri (khusus entri SOLUTION) untuk tab Dashboard GUI."""
     kode = normalisasi_kode_proyek(kode_proyek)
+    caps = laci_capabilities(conn)
+    type_clause = (
+        f"AND COALESCE(entry_type, '{ENTRY_TYPE_SOLUTION}') = '{ENTRY_TYPE_SOLUTION}'"
+        if caps["has_entry_type"]
+        else ""
+    )
     row_stats = conn.execute(
-        """
+        f"""
         SELECT 
             COUNT(*) AS total_solusi,
             COALESCE(AVG(confidence), 0.7) AS avg_conf,
@@ -263,7 +282,7 @@ def hitung_self_assessment_proyek(conn: sqlite3.Connection, kode_proyek: str) ->
             COALESCE(SUM(CASE WHEN is_stale = 1 THEN 1 ELSE 0 END), 0) AS total_stale,
             COALESCE(SUM(CASE WHEN COALESCE(NULLIF(provenance, ''), CASE WHEN COALESCE(hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END) = 'VERIFIED' THEN 1 ELSE 0 END), 0) AS total_verified
         FROM laci_arsip
-        WHERE kode_proyek = ?
+        WHERE kode_proyek = ? {type_clause}
         """,
         (kode,),
     ).fetchone()
@@ -453,3 +472,290 @@ def hapus_proyek(conn: sqlite3.Connection, kode_proyek: str) -> dict[str, int]:
             except (sqlite3.Error, RuntimeError, ValueError, OSError) as exc:
                 logger.warning("Gagal menghapus vektor untuk solusi #%d pada hapus_proyek: %s", sid, exc)
     return terhapus
+
+
+# ---------------------------------------------------------------------------
+# Elastic Memory Hygiene Cleanup (Dry-Run + WAL-Safe Backup + Soft-Quarantine)
+# ---------------------------------------------------------------------------
+def _resolusi_workspace_cleanup(
+    conn: sqlite3.Connection, kode: str, path_workspace: str | None = None
+) -> Path | None:
+    ws_raw = path_workspace
+    if not ws_raw:
+        try:
+            row_ws = conn.execute(
+                "SELECT path_workspace FROM peta_workspace WHERE kode_proyek = ? ORDER BY waktu_dibuat DESC LIMIT 1",
+                (kode,),
+            ).fetchone()
+            if row_ws and row_ws["path_workspace"]:
+                ws_raw = str(row_ws["path_workspace"])
+        except sqlite3.Error:
+            ws_raw = None
+    if not ws_raw:
+        return None
+    cand = Path(str(ws_raw).strip())
+    return cand.resolve() if cand.is_dir() else None
+
+
+def _backup_sqlite_wal_aman(src_conn: sqlite3.Connection, backup_dir: Path, db_name: str = "sleep_mcp.db") -> Path:
+    """Membuat cadangan atomik WAL-safe memakai `sqlite3.Connection.backup()`."""
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stem = Path(db_name).stem or "sleep_mcp"
+    dst_path = backup_dir / f"{stem}.{ts}.bak.db"
+    idx = 1
+    while dst_path.exists():
+        dst_path = backup_dir / f"{stem}.{ts}-{idx}.bak.db"
+        idx += 1
+    dst_conn = sqlite3.connect(str(dst_path), timeout=5.0)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+    return dst_path
+
+
+def _cek_peringatan_hmac_team(ws: Path | None) -> str:
+    """Memberi peringatan bila `team_memory.json` bertanda tangan HMAC namun secret lokal tidak ada."""
+    if ws is None:
+        return ""
+    secret = ambil_team_secret(str(ws))
+    if secret:
+        return ""
+    for fp in (ws / ".karjimut" / "team_memory.json", ws / ".sleep-mcp" / "team_memory.json"):
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict) and data.get("signature"):
+                return (
+                    f"[Peringatan HMAC] {fp} bertanda tangan HMAC dan KARJIMUT_TEAM_SECRET belum tersedia; "
+                    f"ekspor ulang dilewati. Jalankan `karjimut team-key` setelah mengatur secret agar "
+                    f"baca_ktp_proyek() tidak mengimpor balik data lama."
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
+    return ""
+
+
+def rencanakan_cleanup_proyek(
+    conn: sqlite3.Connection,
+    kode_proyek: str,
+    path_workspace: str | None = None,
+) -> dict[str, Any]:
+    """Menganalisis KTP & `laci_arsip` proyek secara read-only tanpa mengubah database."""
+    kode = normalisasi_kode_proyek(kode_proyek)
+    settings = get_settings()
+    ws = _resolusi_workspace_cleanup(conn, kode, path_workspace)
+
+    ktp_row = conn.execute(
+        "SELECT ringkasan_inti, jumlah_token, versi_ktp FROM ktp_proyek WHERE kode_proyek = ?",
+        (kode,),
+    ).fetchone()
+
+    ktp_plan: dict[str, Any] = {
+        "exists": ktp_row is not None,
+        "changed": False,
+        "versi_ktp": int(ktp_row["versi_ktp"]) if ktp_row else 0,
+        "rules_before": 0,
+        "rules_after": 0,
+        "rules_merged": 0,
+        "changelog_dropped": 0,
+        "struktur_pruned": [],
+        "polarity_conflicts": [],
+        "ktp_before": str(ktp_row["ringkasan_inti"]) if ktp_row else "",
+        "ktp_after": str(ktp_row["ringkasan_inti"]) if ktp_row else "",
+    }
+
+    if ktp_row and str(ktp_row["ringkasan_inti"] or "").strip():
+        ktp_lama = str(ktp_row["ringkasan_inti"])
+        parsed = urai_ktp(ktp_lama, kode)
+        rapi = rapikan_komponen_ktp(
+            kode,
+            parsed["identitas"],
+            parsed["stack"],
+            parsed["struktur"],
+            parsed["aturan"],
+            max_aturan=_batas_aturan_aktif(settings.ktp_max_tokens),
+            workspace=ws,
+            identitas_lama=parsed["identitas"],
+        )
+        ktp_baru = susun_ktp_terbatas(
+            kode,
+            rapi["identitas"],
+            rapi["stack"],
+            rapi["struktur"],
+            rapi["aturan"],
+            settings.ktp_max_tokens,
+        )
+        ktp_plan.update(
+            {
+                "changed": normalisasi_spasi(ktp_baru) != normalisasi_spasi(ktp_lama),
+                "rules_before": len(parsed["aturan"]),
+                "rules_after": len(rapi["aturan"]),
+                "rules_merged": int(rapi["stats"]["rules_merged"]),
+                "changelog_dropped": int(rapi["stats"]["changelog_dropped"]),
+                "struktur_pruned": list(rapi["stats"]["struktur_pruned_items"]),
+                "polarity_conflicts": list(rapi["stats"]["polarity_conflicts"]),
+                "ktp_after": ktp_baru,
+            }
+        )
+
+    caps = laci_capabilities(conn)
+    et_sel = "COALESCE(entry_type, 'SOLUTION') AS entry_type" if caps["has_entry_type"] else "'SOLUTION' AS entry_type"
+    rows = conn.execute(
+        f"""
+        SELECT id, tag_masalah, solusi_paten, COALESCE(is_stale, 0) AS is_stale, {et_sel}
+        FROM laci_arsip
+        WHERE kode_proyek = ? AND COALESCE(is_stale, 0) = 0
+        ORDER BY id ASC
+        """,
+        (kode,),
+    ).fetchall()
+
+    laci_to_stale: list[dict[str, Any]] = []
+    laci_to_decision: list[dict[str, Any]] = []
+    laci_text_cleaned: list[dict[str, Any]] = []
+
+    for r in rows:
+        sid = int(r["id"])
+        tags = str(r["tag_masalah"] or "")
+        teks_lama = str(r["solusi_paten"] or "")
+        et_lama = normalisasi_entry_type(r["entry_type"])
+        klas = klasifikasi_entri_laci(teks_lama, tags)
+        if klas is None:
+            laci_to_stale.append({"id": sid, "tag_masalah": tags, "preview": teks_lama[:120]})
+            continue
+        teks_bersih = bersihkan_klausa_efemeral(teks_lama)
+        if klas != et_lama:
+            laci_to_decision.append(
+                {"id": sid, "tag_masalah": tags, "from_type": et_lama, "to_type": klas, "preview": teks_bersih[:120]}
+            )
+        if teks_bersih and normalisasi_spasi(teks_bersih) != normalisasi_spasi(teks_lama):
+            laci_text_cleaned.append(
+                {"id": sid, "tag_masalah": tags, "before": teks_lama, "after": teks_bersih}
+            )
+
+    return {
+        "kode_proyek": kode,
+        "workspace": str(ws) if ws else "",
+        "active_sleep_cycle": _ada_batch_aktif(conn, kode),
+        "ktp": ktp_plan,
+        "laci_scanned": len(rows),
+        "laci_to_stale": laci_to_stale,
+        "laci_to_decision": laci_to_decision,
+        "laci_text_cleaned": laci_text_cleaned,
+        "has_changes": bool(ktp_plan["changed"] or laci_to_stale or laci_to_decision or laci_text_cleaned),
+        "team_sync_warning": _cek_peringatan_hmac_team(ws),
+    }
+
+
+def eksekusi_cleanup_proyek(
+    db_path: str | None,
+    kode_proyek: str,
+    path_workspace: str | None = None,
+    *,
+    backup_dir: str | Path | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Menjalankan `karjimut cleanup` (default dry-run; `--apply` dengan backup WAL & lock guard)."""
+    settings = get_settings()
+    resolved_db = db_path or settings.db_path
+    kode = normalisasi_kode_proyek(kode_proyek)
+
+    with koneksi(resolved_db) as conn:
+        plan = rencanakan_cleanup_proyek(conn, kode, path_workspace=path_workspace)
+        if not apply or not plan["has_changes"]:
+            return {
+                **plan,
+                "applied": False,
+                "backup_path": "",
+                "team_exported_path": "",
+            }
+
+        # 1. Cek kunci Sleep Cycle aktif di dalam transaksi singkat sebelum backup
+        with transaksi(conn):
+            if _ada_batch_aktif(conn, kode):
+                raise RuntimeError(
+                    f"Sleep Cycle sedang berjalan pada proyek '{kode}' (status_rangkum=1). "
+                    f"Tunggu selesai sebelum menjalankan cleanup --apply."
+                )
+
+        # 2. Backup WAL-safe via sqlite3.Connection.backup()
+        if resolved_db != ":memory:":
+            bdir = Path(backup_dir).resolve() if backup_dir else (Path(resolved_db).resolve().parent / "backups")
+            backup_fp = _backup_sqlite_wal_aman(conn, bdir, Path(resolved_db).name)
+            backup_path_str = str(backup_fp)
+        else:
+            backup_path_str = ""
+
+        # 3. Terapkan mutasi atomik di dalam BEGIN IMMEDIATE (re-check lock)
+        caps = laci_capabilities(conn)
+        cleaned_map = {int(x["id"]): str(x["after"]) for x in plan["laci_text_cleaned"]}
+        retype_map = {int(x["id"]): str(x["to_type"]) for x in plan["laci_to_decision"]}
+        stale_ids = [int(x["id"]) for x in plan["laci_to_stale"]]
+
+        with transaksi(conn):
+            if _ada_batch_aktif(conn, kode):
+                raise RuntimeError(
+                    f"Sleep Cycle baru saja dimulai pada proyek '{kode}'; cleanup dibatalkan secara aman."
+                )
+            if plan["ktp"]["changed"]:
+                terapkan_ktp_baru(
+                    conn,
+                    kode,
+                    plan["ktp"]["ktp_after"],
+                    settings.ktp_max_tokens,
+                    simpan_snapshot=True,
+                    terapkan_higienitas=False,
+                )
+            for sid in stale_ids:
+                conn.execute(
+                    "UPDATE laci_arsip SET is_stale = 1 WHERE id = ? AND kode_proyek = ?",
+                    (sid, kode),
+                )
+            for sid, new_type in retype_map.items():
+                if caps["has_entry_type"]:
+                    conn.execute(
+                        "UPDATE laci_arsip SET entry_type = ?, embedding_backend = NULL WHERE id = ? AND kode_proyek = ?",
+                        (new_type, sid, kode),
+                    )
+            for sid, new_text in cleaned_map.items():
+                conn.execute(
+                    "UPDATE laci_arsip SET solusi_paten = ?, embedding_backend = NULL WHERE id = ? AND kode_proyek = ?",
+                    (new_text, sid, kode),
+                )
+            konflik = plan["ktp"]["polarity_conflicts"]
+            ringkas_konflik = format_ringkas_konflik_polaritas(konflik)
+            try:
+                ada_audit = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_drift_memori'"
+                ).fetchone()
+                if ada_audit and ringkas_konflik:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO audit_drift_memori
+                            (kode_proyek, ktp_drift_ringkas, jumlah_solusi_drift, jumlah_ktp_drift, sumber_indeks, waktu_audit)
+                        VALUES (?, ?, 0, ?, 'HYGIENE', CURRENT_TIMESTAMP)
+                        """,
+                        (kode, ringkas_konflik, len(konflik)),
+                    )
+            except sqlite3.Error:
+                pass
+
+        # 4. Operasi berat (vektor & ekspor tim) di luar transaksi BEGIN IMMEDIATE
+        try:
+            from .embedding import sinkron_vektor_laci_arsip
+
+            sinkron_vektor_laci_arsip(conn, limit=200, kode_proyek=kode)
+        except Exception as exc_vec:
+            logger.debug("Sinkron vektor pasca cleanup dilewati: %s", exc_vec)
+
+        ws_eff = plan["workspace"] or path_workspace
+        exported_path = ekspor_memori_tim(conn, kode, ws_eff or None) or ""
+        return {
+            **plan,
+            "applied": True,
+            "backup_path": backup_path_str,
+            "team_exported_path": exported_path,
+        }

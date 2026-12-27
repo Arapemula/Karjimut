@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from .archive_manager import parse_id_solusi_aman
+from .archive_manager import normalisasi_entry_type, parse_id_solusi_aman
 from .config import Settings, get_settings, setup_logging
 from .fts_search import normalisasi_tag
 from .ktp_manager import local_rule_based_distiller
@@ -16,7 +16,8 @@ from .log_parser import (
     MAX_CHARS_PER_LOG_PROMPT,
     _RE_PROMPT_BREAKOUT,
     bersihkan_injeksi_memori,
-    layak_masuk_laci_arsip,
+    bersihkan_klausa_efemeral,
+    klasifikasi_entri_laci,
     ringkas_stack_trace,
     sanitasi_pesan_error,
 )
@@ -33,18 +34,21 @@ SYSTEM_PROMPT_CONSOLIDATOR = (
     "dan seluruh aturan wajib proyek saat ini secara utuh tanpa memotong aturan lama yang masih relevan, "
     "namun hapus aturan atau teknologi lama apabila log terbaru menyatakan sudah dicabut/dimigrasi. "
     "(2) Jika di dalam log terbaru terdapat masalah teknis/bug yang akhirnya berhasil "
-    "diselesaikan, ekstrak hanya solusi berhasilnya dalam maksimal 2-3 kalimat beserta 3 hingga 5 tag "
-    "kata kunci/gejala error berhuruf kecil (format #kata-kunci). Jika masalah tersebut merujuk pada "
-    "entri yang sudah ada di [Daftar ID & Tag Arsip Solusi Eksisting], isi atribut id_arsip_target "
+    "diselesaikan, atau keputusan teknis/arsitektur modul yang penting untuk diingat, ekstrak intinya "
+    "dalam maksimal 2-3 kalimat (BUANG status git push, commit hash, tag versi, rilis PyPI, dan jumlah unit test) "
+    "beserta 3 hingga 5 tag kata kunci berhuruf kecil (format #kata-kunci), dan isi field `entry_type` dengan "
+    "`\"SOLUTION\"` (perbaikan bug/error/workaround) atau `\"DECISION\"` (keputusan arsitektur/perubahan perilaku modul). "
+    "Jika masalah tersebut merujuk pada entri bertipe sama di [Daftar ID & Tag Arsip Solusi Eksisting], isi atribut id_arsip_target "
     "dengan ID entri tersebut dan gunakan tag utama yang sama agar sistem dapat memperbarui catatan "
-    "lama tanpa duplikasi; jika masalah baru, isi id_arsip_target dengan null. "
+    "lama tanpa duplikasi; jika entri baru, isi id_arsip_target dengan null. "
     "Bila solusi baru menggantikan pendekatan lama yang salah/usang pada daftar eksisting, isi supersedes_id "
     "dengan ID entri lama tersebut (jika tidak, null). Keluarkan hasil "
     "semata-mata dalam format JSON valid dengan skema: {\"ktp_proyek_baru\": \"...\", \"arsip_solusi\": "
-    "[{\"id_arsip_target\": null, \"supersedes_id\": null, \"tag_masalah\": \"#tag1, #tag2, #tag3\", \"solusi_paten\": \"...\"}]}. "
-    "Panduan kualitas: kalimat pertama KTP wajib menjelaskan fungsi/tujuan proyek (jangan hanya mengulang "
-    "nama proyek); buang teknologi, direktori, atau aturan yang menurut log terbaru sudah dihapus/diganti; "
-    "pertahankan seluruh aturan wajib yang masih berlaku beserta kode inline/nama file penting."
+    "[{\"id_arsip_target\": null, \"supersedes_id\": null, \"entry_type\": \"SOLUTION\", \"tag_masalah\": \"#tag1, #tag2, #tag3\", \"solusi_paten\": \"...\"}]}. "
+    "Panduan kualitas: kalimat pertama KTP wajib menjelaskan fungsi/tujuan proyek (jangan menimpa identitas dengan string rilis); "
+    "bagian Struktur: hanya boleh berisi direktori workspace nyata (tanpa git ref, commit hash, atau tag); "
+    "buang teknologi, direktori, atau aturan yang menurut log terbaru sudah dihapus/diganti; "
+    "pertahankan seluruh aturan wajib yang masih berlaku secara unik tanpa duplikasi."
 )
 
 SYSTEM_PROMPT_KOMPRESI = (
@@ -59,7 +63,8 @@ def susun_user_prompt(konteks: dict[str, Any]) -> str:
     ktp = sanitasi_pesan_error(str(konteks.get("ktp_lama") or "")) or "(belum ada - proyek baru)"
     arsip = konteks.get("arsip_eksisting") or []
     daftar_arsip = "\n".join(
-        f"- id={a['id']} | {sanitasi_pesan_error(str(a['tag_masalah']))}" for a in arsip
+        f"- id={a['id']} [{normalisasi_entry_type(a.get('entry_type'))}] | {sanitasi_pesan_error(str(a['tag_masalah']))}"
+        for a in arsip
     ) or "(kosong)"
     blok_log = []
     for log in konteks.get("log_batch") or []:
@@ -101,16 +106,28 @@ def validasi_output_distiller(data: dict[str, Any]) -> dict[str, Any]:
     for item in arsip_mentah:
         if not isinstance(item, dict):
             continue
-        solusi = bersihkan_injeksi_memori(sanitasi_pesan_error(str(item.get("solusi_paten") or "").strip()))
+        solusi = bersihkan_klausa_efemeral(
+            bersihkan_injeksi_memori(sanitasi_pesan_error(str(item.get("solusi_paten") or "").strip()))
+        )
         tag = item.get("tag_masalah") or ""
         tag_str = ", ".join(tag) if isinstance(tag, list) else str(tag)
-        if not solusi or not normalisasi_tag(tag_str) or not layak_masuk_laci_arsip(solusi, tag_str):
+        if not solusi or not normalisasi_tag(tag_str):
             continue
+        klas_auto = klasifikasi_entri_laci(solusi, tag_str)
+        if klas_auto is None:
+            continue
+        raw_et = item.get("entry_type")
+        entry_type = normalisasi_entry_type(raw_et, default=klas_auto) if raw_et else klas_auto
         target = parse_id_solusi_aman(item.get("id_arsip_target"))
         sup_id = parse_id_solusi_aman(item.get("supersedes_id"))
         if sup_id == target:
             sup_id = None
-        entry: dict[str, Any] = {"id_arsip_target": target, "tag_masalah": tag_str, "solusi_paten": solusi}
+        entry: dict[str, Any] = {
+            "id_arsip_target": target,
+            "entry_type": entry_type,
+            "tag_masalah": tag_str,
+            "solusi_paten": solusi,
+        }
         if sup_id is not None:
             entry["supersedes_id"] = sup_id
         arsip.append(entry)
@@ -127,12 +144,17 @@ def _post_json(client: httpx.Client, url: str, headers: dict[str, str], body: di
 
 
 def panggil_llm_json(
-    system_prompt: str, user_prompt: str, settings: Settings | None = None
+    system_prompt: str,
+    user_prompt: str,
+    settings: Settings | None = None,
+    *,
+    min_output_tokens: int = 0,
 ) -> tuple[str, int, int]:
-    """Memanggil endpoint LLM dalam JSON mode."""
+    """Memanggil endpoint LLM dalam JSON mode dengan kapasitas keluaran dinamis & deteksi truncasi."""
     s = settings or get_settings()
     base = s.llm_api_base_url.rstrip("/")
     timeout = httpx.Timeout(s.llm_timeout_seconds, connect=10.0)
+    max_out_tokens = min(8192, max(int(s.llm_max_output_tokens), int(min_output_tokens or 0), 512))
     token_prompt = token_completion = 0
     with httpx.Client(timeout=timeout) as client:
         if s.llm_provider == "gemini":
@@ -144,12 +166,22 @@ def panggil_llm_json(
             body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {"temperature": s.llm_temperature, "responseMimeType": "application/json"},
+                "generationConfig": {
+                    "temperature": s.llm_temperature,
+                    "responseMimeType": "application/json",
+                    "maxOutputTokens": max_out_tokens,
+                },
             }
             resp = client.post(url, headers=headers, json=body)
             resp.raise_for_status()
             data = resp.json()
-            teks = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
+            cand0 = (data.get("candidates") or [{}])[0]
+            if str(cand0.get("finishReason") or "").upper() == "MAX_TOKENS":
+                logger.warning("Respons Gemini terpotong batas MAX_TOKENS (maxOutputTokens=%d).", max_out_tokens)
+                raise ValueError(
+                    f"Respons LLM Gemini terpotong batas max_tokens ({max_out_tokens}); naikkan LLM_MAX_OUTPUT_TOKENS."
+                )
+            teks = "".join(p.get("text", "") for p in cand0["content"]["parts"])
             usage = data.get("usageMetadata") or {}
             token_prompt = int(usage.get("promptTokenCount") or 0)
             token_completion = int(usage.get("candidatesTokenCount") or 0)
@@ -163,14 +195,22 @@ def panggil_llm_json(
                 headers["x-api-key"] = s.llm_api_key
             body = {
                 "model": s.llm_model_name,
-                "max_tokens": 1024,
+                "max_tokens": max_out_tokens,
                 "temperature": s.llm_temperature,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
             }
             resp = _post_json(client, url, headers, body)
+            if resp.status_code == 400 and "max_tokens" in resp.text.lower() and max_out_tokens > 4096:
+                body["max_tokens"] = 4096
+                resp = _post_json(client, url, headers, body)
             resp.raise_for_status()
             data = resp.json()
+            if str(data.get("stop_reason") or "").lower() == "max_tokens":
+                logger.warning("Respons Anthropic terpotong batas max_tokens (%d).", body["max_tokens"])
+                raise ValueError(
+                    f"Respons LLM Anthropic terpotong batas max_tokens ({body['max_tokens']}); naikkan LLM_MAX_OUTPUT_TOKENS."
+                )
             teks = "".join(
                 block.get("text", "")
                 for block in (data.get("content") or [])
@@ -186,11 +226,16 @@ def panggil_llm_json(
                 "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 "stream": False,
                 "format": "json",
-                "options": {"temperature": s.llm_temperature},
+                "options": {"temperature": s.llm_temperature, "num_predict": max_out_tokens},
             }
             resp = client.post(url, json=body)
             resp.raise_for_status()
             data = resp.json()
+            if str(data.get("done_reason") or "").lower() == "length":
+                logger.warning("Respons Ollama terpotong batas num_predict (%d).", max_out_tokens)
+                raise ValueError(
+                    f"Respons LLM Ollama terpotong batas max_tokens ({max_out_tokens}); naikkan LLM_MAX_OUTPUT_TOKENS."
+                )
             teks = data["message"]["content"]
             token_prompt = int(data.get("prompt_eval_count") or 0)
             token_completion = int(data.get("eval_count") or 0)
@@ -203,15 +248,25 @@ def panggil_llm_json(
                 "model": s.llm_model_name,
                 "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 "temperature": s.llm_temperature,
+                "max_tokens": max_out_tokens,
                 "response_format": {"type": "json_object"},
             }
             resp = _post_json(client, url, headers, body)
             if resp.status_code == 400 and "response_format" in resp.text:
                 body.pop("response_format")
                 resp = _post_json(client, url, headers, body)
+            if resp.status_code == 400 and "max_tokens" in resp.text.lower() and "max_tokens" in body:
+                body.pop("max_tokens")
+                resp = _post_json(client, url, headers, body)
             resp.raise_for_status()
             data = resp.json()
-            teks = data["choices"][0]["message"]["content"] or ""
+            choice0 = (data.get("choices") or [{}])[0]
+            if str(choice0.get("finish_reason") or "").lower() == "length":
+                logger.warning("Respons OpenAI-compatible terpotong finish_reason=length (max_tokens=%d).", max_out_tokens)
+                raise ValueError(
+                    f"Respons LLM terpotong batas max_tokens ({max_out_tokens}); naikkan LLM_MAX_OUTPUT_TOKENS."
+                )
+            teks = choice0["message"]["content"] or ""
             usage = data.get("usage") or {}
             token_prompt = int(usage.get("prompt_tokens") or 0)
             token_completion = int(usage.get("completion_tokens") or 0)
@@ -249,7 +304,10 @@ def distilasi(
         return _lokal()
 
     try:
-        teks, tp, tc = panggil_llm_json(SYSTEM_PROMPT_CONSOLIDATOR, user_prompt, s)
+        min_out = hitung_token(str(konteks.get("ktp_lama") or "")) * 2 + 1024
+        teks, tp, tc = panggil_llm_json(
+            SYSTEM_PROMPT_CONSOLIDATOR, user_prompt, s, min_output_tokens=min_out
+        )
         hasil = validasi_output_distiller(ekstrak_json(teks))
         if s.ktp_max_tokens > 0 and hitung_token(hasil["ktp_proyek_baru"]) > s.ktp_max_tokens:
             logger.info("KTP hasil LLM > %d token, menjalankan 1x retry kompresi.", s.ktp_max_tokens)

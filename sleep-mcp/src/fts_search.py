@@ -18,8 +18,8 @@ import re
 import sqlite3
 from typing import Any, Iterable
 
-from .config import setup_logging
-from .db import koneksi, normalisasi_kode_proyek
+from .config import get_settings, setup_logging
+from .db import koneksi, laci_capabilities, normalisasi_kode_proyek
 
 logger = setup_logging("sleep_mcp.fts")
 
@@ -173,11 +173,39 @@ QUERY_SQL_BM25_LEGACY = f"""
 
 def _laci_punya_kolom_kognitif(conn: sqlite3.Connection) -> bool:
     """Memeriksa apakah `laci_arsip` sudah memiliki kolom `provenance` & `salience` (aman untuk DB lama RO)."""
-    try:
-        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(laci_arsip)").fetchall()}
-        return "provenance" in cols and "salience" in cols
-    except sqlite3.Error:
-        return False
+    return laci_capabilities(conn)["has_cognitive"]
+
+
+def _sql_bm25_dinamis(conn: sqlite3.Connection) -> str:
+    caps = laci_capabilities(conn)
+    et_sel = (
+        "COALESCE(a.entry_type, 'SOLUTION') AS entry_type,"
+        if caps["has_entry_type"]
+        else "'SOLUTION' AS entry_type,"
+    )
+    if caps["has_cognitive"]:
+        cog_sel = (
+            "COALESCE(a.provenance, CASE WHEN COALESCE(a.hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END) AS provenance,\n"
+            "           COALESCE(a.salience, 1.0) AS salience,"
+        )
+    else:
+        cog_sel = f"{_SQL_LEGACY_PROV_A} AS provenance,\n           1.0 AS salience,"
+    return f"""
+        SELECT a.id, a.kode_proyek, a.tag_masalah, a.solusi_paten, a.waktu_dibuat,
+               COALESCE(a.confidence, 0.7) AS confidence,
+               COALESCE(a.hit_count, 0) AS hit_count,
+               COALESCE(a.miss_count, 0) AS miss_count,
+               COALESCE(a.is_stale, 0) AS is_stale,
+               COALESCE(a.catatan_evaluasi, '') AS catatan_evaluasi,
+               {cog_sel}
+               {et_sel}
+               bm25(laci_arsip_fts) AS skor_bm25
+        FROM laci_arsip_fts f
+        JOIN laci_arsip a ON f.rowid = a.id
+        WHERE laci_arsip_fts MATCH ? AND a.kode_proyek = ?
+        ORDER BY bm25(laci_arsip_fts)
+        LIMIT ?
+    """
 
 
 def ekstrak_token_kata_kunci(kata_kunci: str) -> list[str]:
@@ -377,6 +405,8 @@ def _baris_ke_dict(row: sqlite3.Row, metode: str) -> dict[str, Any]:
     except (TypeError, ValueError):
         sal_val = 1.0
     data["salience"] = round(max(0.5, min(2.0, sal_val)), 2)
+    raw_et = str(data.get("entry_type") or "SOLUTION").strip().upper()
+    data["entry_type"] = raw_et if raw_et in ("SOLUTION", "DECISION") else "SOLUTION"
     data["metode"] = metode
     return data
 
@@ -414,13 +444,18 @@ def cari_fallback_like(
         params_skor.extend([pola, pola])
         where_parts.append("(lower(tag_masalah) LIKE ? OR lower(solusi_paten) LIKE ?)")
         params_where.extend([pola, pola])
-    has_cog = _laci_punya_kolom_kognitif(conn)
+    caps = laci_capabilities(conn)
     cog_cols = (
         f"COALESCE(provenance, {_SQL_LEGACY_PROV}) AS provenance,\n"
         "               COALESCE(salience, 1.0) AS salience,"
-        if has_cog
+        if caps["has_cognitive"]
         else f"{_SQL_LEGACY_PROV} AS provenance,\n"
         "               1.0 AS salience,"
+    )
+    et_col = (
+        "COALESCE(entry_type, 'SOLUTION') AS entry_type,"
+        if caps["has_entry_type"]
+        else "'SOLUTION' AS entry_type,"
     )
     sql = f"""
         SELECT id, kode_proyek, tag_masalah, solusi_paten, waktu_dibuat,
@@ -430,6 +465,7 @@ def cari_fallback_like(
                COALESCE(is_stale, 0) AS is_stale,
                COALESCE(catatan_evaluasi, '') AS catatan_evaluasi,
                {cog_cols}
+               {et_col}
                NULL AS skor_bm25, ({' + '.join(skor_parts)}) AS skor_like
         FROM laci_arsip
         WHERE kode_proyek = ? AND ({' OR '.join(where_parts)})
@@ -459,13 +495,18 @@ def _cari_vektor_terfilter_proyek(
     if norm_q <= 0.0:
         return []
 
-    has_cog = _laci_punya_kolom_kognitif(conn)
+    caps = laci_capabilities(conn)
     cog_sel_a = (
         f"COALESCE(a.provenance, {_SQL_LEGACY_PROV_A}) AS provenance,\n"
         "               COALESCE(a.salience, 1.0) AS salience,"
-        if has_cog
+        if caps["has_cognitive"]
         else f"{_SQL_LEGACY_PROV_A} AS provenance,\n"
         "               1.0 AS salience,"
+    )
+    et_sel_a = (
+        "COALESCE(a.entry_type, 'SOLUTION') AS entry_type,"
+        if caps["has_entry_type"]
+        else "'SOLUTION' AS entry_type,"
     )
     rows = conn.execute(
         f"""
@@ -476,6 +517,7 @@ def _cari_vektor_terfilter_proyek(
                COALESCE(a.is_stale, 0) AS is_stale,
                COALESCE(a.catatan_evaluasi, '') AS catatan_evaluasi,
                {cog_sel_a}
+               {et_sel_a}
                v.embedding AS vec_blob
         FROM laci_arsip a
         JOIN laci_arsip_vec v ON v.id = a.id
@@ -534,13 +576,18 @@ def cari_vektor_solusi_conn(
         raw_bytes = vector_ke_bytes(vec)
         k_pool = max(50, int(limit) * 10)
 
-        has_cog = _laci_punya_kolom_kognitif(conn)
+        caps = laci_capabilities(conn)
         cog_sel_a = (
             f"COALESCE(a.provenance, {_SQL_LEGACY_PROV_A}) AS provenance,\n"
             "                   COALESCE(a.salience, 1.0) AS salience,"
-            if has_cog
+            if caps["has_cognitive"]
             else f"{_SQL_LEGACY_PROV_A} AS provenance,\n"
             "                   1.0 AS salience,"
+        )
+        et_sel_a = (
+            "COALESCE(a.entry_type, 'SOLUTION') AS entry_type,"
+            if caps["has_entry_type"]
+            else "'SOLUTION' AS entry_type,"
         )
         query_sql = f"""
             SELECT a.id, a.kode_proyek, a.tag_masalah, a.solusi_paten, a.waktu_dibuat,
@@ -550,6 +597,7 @@ def cari_vektor_solusi_conn(
                    COALESCE(a.is_stale, 0) AS is_stale,
                    COALESCE(a.catatan_evaluasi, '') AS catatan_evaluasi,
                    {cog_sel_a}
+                   {et_sel_a}
                    v.distance AS skor_jarak_vektor
             FROM laci_arsip_vec v
             JOIN laci_arsip a ON v.id = a.id
@@ -609,20 +657,25 @@ def reciprocal_rank_fusion(
         hit = int(data.get("hit_count", 0))
         miss = int(data.get("miss_count", 0))
         is_stale = int(data.get("is_stale", 0))
-        rasio_bayesian = (hit + 1.0) / (hit + miss + 2.0)
-        pengali_hit = 0.85 + 0.30 * rasio_bayesian
-        prov = str(data.get("provenance") or ("VERIFIED" if hit >= 1 else "INFERRED")).upper()
-        try:
-            sal_raw = float(data.get("salience") if data.get("salience") is not None else 1.0)
-            if math.isnan(sal_raw) or math.isinf(sal_raw):
-                sal_raw = 1.0
-            sal = max(0.5, min(2.0, sal_raw))
-        except (TypeError, ValueError):
-            sal = 1.0
-        pengali_prov = 1.08 if (prov == "VERIFIED" and not is_stale) else 1.0
-        pengali_sal = 1.0 + 0.12 * max(0.0, sal - 1.0)
-        # Penalti stale jika solusi usang, boost halus jika terverifikasi, salience tinggi, & hit ratio tinggi
-        pengali = (0.5 + 0.5 * conf) * pengali_hit * pengali_prov * pengali_sal * (0.35 if is_stale else 1.0)
+        entry_type = str(data.get("entry_type") or "SOLUTION").strip().upper()
+        if entry_type == "DECISION":
+            # DECISION tidak ikut dinilai nilai_solusi(), jadi diberi pengali netral agar tidak dirugikan hit_count=0
+            pengali = 0.35 if is_stale else 1.0
+        else:
+            rasio_bayesian = (hit + 1.0) / (hit + miss + 2.0)
+            pengali_hit = 0.85 + 0.30 * rasio_bayesian
+            prov = str(data.get("provenance") or ("VERIFIED" if hit >= 1 else "INFERRED")).upper()
+            try:
+                sal_raw = float(data.get("salience") if data.get("salience") is not None else 1.0)
+                if math.isnan(sal_raw) or math.isinf(sal_raw):
+                    sal_raw = 1.0
+                sal = max(0.5, min(2.0, sal_raw))
+            except (TypeError, ValueError):
+                sal = 1.0
+            pengali_prov = 1.08 if (prov == "VERIFIED" and not is_stale) else 1.0
+            pengali_sal = 1.0 + 0.12 * max(0.0, sal - 1.0)
+            # Penalti stale jika solusi usang, boost halus jika terverifikasi, salience tinggi, & hit ratio tinggi
+            pengali = (0.5 + 0.5 * conf) * pengali_hit * pengali_prov * pengali_sal * (0.35 if is_stale else 1.0)
         skor_final = base_score * pengali
         data["skor_rrf"] = round(skor_final, 6)
         # Tetapkan metode utama (prioritaskan FTS5_BM25 untuk backward compatibility test)
@@ -730,7 +783,12 @@ def cari_lintas_proyek(
                 "SELECT ringkasan_inti FROM ktp_proyek WHERE kode_proyek = ?", (p_kode,)
             ).fetchone()
             stack_p = set(deteksi_teknologi(p_ktp["ringkasan_inti"])) if p_ktp else set()
-            sim = jaccard_similarity(stack_asal, stack_p) if (stack_asal and stack_p) else 0.1
+            if stack_asal and stack_p:
+                sim = jaccard_similarity(stack_asal, stack_p)
+                if sim < 0.25:
+                    continue
+            else:
+                sim = 0.1
             kandidat_proyek.append((sim, p_kode))
 
         kandidat_proyek.sort(key=lambda x: x[0], reverse=True)
@@ -780,12 +838,13 @@ def cari_solusi_fts_conn(
     kode_proyek: str,
     kata_kunci: str,
     limit: int = 3,
-    cari_eksternal: bool = True,
+    cari_eksternal: bool | None = None,
     include_hot_buffer: bool = True,
 ) -> list[dict[str, Any]]:
-    """Versi :func:`cari_solusi_fts` hybrid (BM25 + Vector + RRF + Hot-Buffer + Cross-Project Fallback)."""
+    """Versi :func:`cari_solusi_fts` hybrid (BM25 + Vector + RRF + Hot-Buffer + Opt-In Cross-Project Fallback)."""
     kode = normalisasi_kode_proyek(kode_proyek)
     limit = max(1, min(int(limit), 10))  # Default Top-3 untuk MCP tool; hingga 10 untuk pencarian GUI
+    efektif_eksternal = get_settings().cross_project_search if cari_eksternal is None else bool(cari_eksternal)
     token_mentah = ekstrak_token_kata_kunci(kata_kunci)
     ada_spesifik = any(t.lstrip("#") not in GENERIC_NOISE_TOKENS for t in token_mentah)
     unit_spesifik = _unit_pencocokan_spesifik(saring_token_spesifik(token_mentah)) if ada_spesifik else []
@@ -795,7 +854,7 @@ def cari_solusi_fts_conn(
     hasil_leksikal: list[dict[str, Any]] = []
     if query:
         try:
-            sql_bm25 = QUERY_SQL_BM25 if _laci_punya_kolom_kognitif(conn) else QUERY_SQL_BM25_LEGACY
+            sql_bm25 = _sql_bm25_dinamis(conn)
             rows = conn.execute(sql_bm25, (query, kode, 10)).fetchall()
             hasil_leksikal = [
                 d
@@ -833,8 +892,8 @@ def cari_solusi_fts_conn(
     if not hasil and unit_spesifik and include_hot_buffer:
         hasil = cari_hot_buffer_antrean(conn, kode, kata_kunci, unit_spesifik, limit=limit)
 
-    # 5. Fallback Lintas Proyek jika belum ada solusi pada proyek aktif
-    if not hasil and cari_eksternal:
+    # 5. Fallback Lintas Proyek (opt-in; nonaktif default demi isolasi antar proyek)
+    if not hasil and efektif_eksternal:
         hasil = cari_lintas_proyek(conn, kode, kata_kunci, limit=limit)
 
     # 6. Cek relasi kausal / supersesi
@@ -863,13 +922,14 @@ def cari_solusi_fts_conn(
 
 
 def cari_solusi_fts(
-    kode_proyek: str, kata_kunci: str, limit: int = 3, db_path: str | None = None
+    kode_proyek: str,
+    kata_kunci: str,
+    limit: int = 3,
+    db_path: str | None = None,
+    cari_eksternal: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Mencari Top-N solusi paling relevan (Hybrid BM25 + Vector) pada ``laci_arsip``.
-
-    Returns:
-        list dict berisi ``id, kode_proyek, tag_masalah, solusi_paten, waktu_dibuat,
-        confidence, hit_count, is_stale, skor_bm25/skor_rrf, metode``.
-    """
+    """Mencari Top-N solusi/keputusan relevan (Hybrid BM25 + Vector) pada ``laci_arsip``."""
     with koneksi(db_path) as conn:
-        return cari_solusi_fts_conn(conn, kode_proyek, kata_kunci, limit)
+        return cari_solusi_fts_conn(
+            conn, kode_proyek, kata_kunci, limit, cari_eksternal=cari_eksternal
+        )

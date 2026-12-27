@@ -88,6 +88,7 @@ DDL_TABEL: tuple[str, ...] = (
         catatan_evaluasi TEXT NULL,
         provenance TEXT NOT NULL DEFAULT 'INFERRED',
         salience REAL NOT NULL DEFAULT 1.0,
+        entry_type TEXT NOT NULL DEFAULT 'SOLUTION',
         waktu_dibuat TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """,
@@ -212,6 +213,7 @@ DDL_INDEKS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_antrean_status_kunci ON antrean_mentah(status_rangkum, waktu_kunci);",
     "CREATE INDEX IF NOT EXISTS idx_laci_proyek ON laci_arsip(kode_proyek);",
     "CREATE INDEX IF NOT EXISTS idx_laci_proyek_confidence ON laci_arsip(kode_proyek, confidence);",
+    "CREATE INDEX IF NOT EXISTS idx_laci_proyek_type ON laci_arsip(kode_proyek, entry_type);",
     "CREATE INDEX IF NOT EXISTS idx_metrik_proyek_jenis ON log_metrik_token(kode_proyek, jenis_aktivitas);",
     "CREATE INDEX IF NOT EXISTS idx_relasi_target ON relasi_solusi(target_id, relasi);",
     "CREATE INDEX IF NOT EXISTS idx_relasi_source ON relasi_solusi(source_id, relasi);",
@@ -397,8 +399,22 @@ def _migrasi_skema_v2(conn: sqlite3.Connection) -> None:
             )
         if cols and "salience" not in cols:
             conn.execute("ALTER TABLE laci_arsip ADD COLUMN salience REAL NOT NULL DEFAULT 1.0;")
+        if cols and "entry_type" not in cols:
+            conn.execute("ALTER TABLE laci_arsip ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'SOLUTION';")
     except Exception as exc:
         logger.warning("Gagal migrasi kolom laci_arsip: %s", exc)
+
+
+def laci_capabilities(conn: sqlite3.Connection) -> dict[str, bool]:
+    """Memeriksa ketersediaan kolom opsional pada `laci_arsip` (aman untuk DB lama `?mode=ro`)."""
+    try:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(laci_arsip)").fetchall()}
+        return {
+            "has_cognitive": ("provenance" in cols and "salience" in cols),
+            "has_entry_type": ("entry_type" in cols),
+        }
+    except sqlite3.Error:
+        return {"has_cognitive": False, "has_entry_type": False}
 
 
 def init_db(db_path: str | None = None) -> str:

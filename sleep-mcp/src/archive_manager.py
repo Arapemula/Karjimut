@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import STATUS_PROCESSED, get_settings, setup_logging
-from .db import normalisasi_kode_proyek, resolve_proyek, transaksi
+from .db import laci_capabilities, normalisasi_kode_proyek, resolve_proyek, transaksi
 from .embedding import simpan_vektor_solusi
 from .fts_search import normalisasi_tag
 from .ktp_manager import (
@@ -36,9 +36,11 @@ from .log_parser import (
     _kata_kunci_aturan,
     _tutup,
     bersihkan_injeksi_memori,
+    bersihkan_klausa_efemeral,
     deteksi_teknologi,
     gabung_aturan,
     jaccard_similarity,
+    klasifikasi_entri_laci,
     layak_masuk_laci_arsip,
 )
 from .tokenizer_utils import batasi_kalimat, normalisasi_spasi, pecah_kalimat
@@ -84,12 +86,48 @@ _TEAM_SOLUTION_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"tag_masalah", "solusi_paten", "confidence"}
 )
 _MAX_TEAM_FILE_BYTES = 512 * 1024
-_MAX_TEAM_KTP_CHARS = 8000
+_MAX_TEAM_KTP_CHARS = 32000
 _MAX_TEAM_SOLUSI_COUNT = 200
 _MAX_TEAM_SOLUSI_CHARS = 1500
 
 PROVENANCE_VERIFIED = "VERIFIED"
 PROVENANCE_INFERRED = "INFERRED"
+
+ENTRY_TYPE_SOLUTION = "SOLUTION"
+ENTRY_TYPE_DECISION = "DECISION"
+ENTRY_TYPE_VALID: frozenset[str] = frozenset({ENTRY_TYPE_SOLUTION, ENTRY_TYPE_DECISION})
+
+# Registri kebijakan siklus hidup Lapis 2 (satu sumber kebenaran lintas konsumen)
+ENTRY_TYPE_POLICY: dict[str, dict[str, bool]] = {
+    ENTRY_TYPE_SOLUTION: {
+        "decays": True,
+        "evaluable": True,
+        "landmine_eligible": True,
+        "team_export_v1": True,
+        "self_assessment_included": True,
+        "salience_eligible": True,
+        "rrf_bayesian_boost": True,
+        "drift_confidence_penalty": True,
+    },
+    ENTRY_TYPE_DECISION: {
+        "decays": False,
+        "evaluable": False,
+        "landmine_eligible": False,
+        "team_export_v1": False,
+        "self_assessment_included": False,
+        "salience_eligible": False,
+        "rrf_bayesian_boost": False,
+        "drift_confidence_penalty": False,
+    },
+}
+
+
+def normalisasi_entry_type(nilai: Any, default: str = ENTRY_TYPE_SOLUTION) -> str:
+    """Menormalisasi `entry_type` ke `'SOLUTION'` atau `'DECISION'`."""
+    raw = str(nilai or "").strip().upper()
+    if raw in ENTRY_TYPE_VALID:
+        return raw
+    return default if default in ENTRY_TYPE_VALID else ENTRY_TYPE_SOLUTION
 
 
 def normalisasi_provenance(nilai: Any, hit_count: int = 0) -> str:
@@ -169,6 +207,11 @@ def terapkan_memory_decay(
     try:
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(laci_arsip)").fetchall()}
         sal_expr = "COALESCE(salience, 1.0)" if "salience" in cols else "1.0"
+        type_clause = (
+            f"AND COALESCE(entry_type, '{ENTRY_TYPE_SOLUTION}') = '{ENTRY_TYPE_SOLUTION}'"
+            if "entry_type" in cols
+            else ""
+        )
         rows = conn.execute(
             f"""
             SELECT id,
@@ -184,6 +227,7 @@ def terapkan_memory_decay(
             FROM laci_arsip
             WHERE kode_proyek = ?
               AND COALESCE(confidence, 0.7) > 0.2
+              {type_clause}
             """,
             (kode_proyek,),
         ).fetchall()
@@ -293,8 +337,13 @@ def sinkron_salience_pagerank(
             except sqlite3.Error as exc:
                 logger.debug("Baca PageRank sidecar dilewati: %s", exc)
 
-    # 2. Ambil daftar solusi aktif + penanda apakah pernah menggantikan solusi gagal (SUPERSEDED)
+    # 2. Ambil daftar solusi aktif (khusus SOLUTION; DECISION dikecualikan dari salience)
     prov_expr = "provenance" if "provenance" in cols else "NULL AS provenance"
+    type_clause = (
+        f"AND COALESCE(entry_type, '{ENTRY_TYPE_SOLUTION}') = '{ENTRY_TYPE_SOLUTION}'"
+        if "entry_type" in cols
+        else ""
+    )
     rows = conn.execute(
         f"""
         SELECT id, tag_masalah, solusi_paten,
@@ -303,7 +352,7 @@ def sinkron_salience_pagerank(
                COALESCE(salience, 1.0) AS salience,
                {prov_expr}
         FROM laci_arsip
-        WHERE kode_proyek = ? AND COALESCE(is_stale, 0) = 0
+        WHERE kode_proyek = ? AND COALESCE(is_stale, 0) = 0 {type_clause}
         """,
         (kode,),
     ).fetchall()
@@ -422,8 +471,14 @@ def perbarui_log_pembelajaran(conn: sqlite3.Connection, kode_proyek: str) -> dic
         if not ada_tabel:
             return {}
 
+        caps = laci_capabilities(conn)
+        type_clause = (
+            f"AND COALESCE(entry_type, '{ENTRY_TYPE_SOLUTION}') = '{ENTRY_TYPE_SOLUTION}'"
+            if caps["has_entry_type"]
+            else ""
+        )
         row = conn.execute(
-            """
+            f"""
             SELECT 
                 COUNT(*) AS total_solusi,
                 COALESCE(AVG(confidence), 0.7) AS avg_conf,
@@ -432,7 +487,7 @@ def perbarui_log_pembelajaran(conn: sqlite3.Connection, kode_proyek: str) -> dic
                 COALESCE(SUM(CASE WHEN confidence >= 0.85 THEN 1 ELSE 0 END), 0) AS total_proven,
                 COALESCE(SUM(CASE WHEN is_stale = 1 THEN 1 ELSE 0 END), 0) AS total_stale
             FROM laci_arsip
-            WHERE kode_proyek = ?
+            WHERE kode_proyek = ? {type_clause}
             """,
             (kode_proyek,),
         ).fetchone()
@@ -497,17 +552,27 @@ def simpan_arsip_deduplikasi(
     item: dict[str, Any],
     sync_vektor: bool = True,
 ) -> dict[str, Any]:
-    """INSERT/UPDATE satu solusi dengan aturan deduplikasi deterministik, vector embedding, & auto-supersede."""
+    """INSERT/UPDATE satu entri Lapis 2 dengan deduplikasi terpartisi `entry_type`, vector embedding, & auto-supersede."""
     tags_baru = normalisasi_tag(item.get("tag_masalah"))
-    teks_mentah = bersihkan_injeksi_memori(str(item.get("solusi_paten") or ""))
+    teks_mentah = bersihkan_klausa_efemeral(bersihkan_injeksi_memori(str(item.get("solusi_paten") or "")))
     batas_kal = 3 if "`" in teks_mentah else 2
     solusi = batasi_kalimat(teks_mentah, batas_kal)
     if not tags_baru or not solusi:
         return {"aksi": "SKIP", "id": None, "alasan": "tag/solusi kosong"}
-    if not layak_masuk_laci_arsip(solusi, tags_baru):
-        return {"aksi": "SKIP", "id": None, "alasan": "bukan solusi teknis konkret"}
+    klas_auto = klasifikasi_entri_laci(solusi, tags_baru)
+    if klas_auto is None:
+        return {"aksi": "SKIP", "id": None, "alasan": "bukan solusi/keputusan teknis konkret"}
+
+    raw_type = item.get("entry_type")
+    entry_type = normalisasi_entry_type(raw_type, default=klas_auto) if raw_type else klas_auto
+    caps = laci_capabilities(conn)
+    has_type_col = caps["has_entry_type"]
+    type_where = "AND COALESCE(entry_type, 'SOLUTION') = ?" if has_type_col else ""
+    type_params: tuple[Any, ...] = (entry_type,) if has_type_col else ()
 
     def _apakah_usang(row: sqlite3.Row) -> bool:
+        if not ENTRY_TYPE_POLICY[entry_type]["decays"]:
+            return int(row["is_stale"] or 0) == 1
         conf = float(row["confidence"] if row["confidence"] is not None else 0.7)
         stale = int(row["is_stale"] or 0)
         return stale == 1 or conf < 0.45
@@ -518,16 +583,25 @@ def simpan_arsip_deduplikasi(
         gabungan = (tags_baru + [t for t in tags_lama if t not in tags_baru])[:MAX_TAG_PER_ARSIP]
         tag_final = ", ".join(gabungan)
         old_sal = normalisasi_salience(row_usang["salience"] if "salience" in row_usang.keys() else 1.0)
-        sal_baru = normalisasi_salience(max(1.25, old_sal))
+        sal_baru = normalisasi_salience(max(1.25, old_sal)) if entry_type == ENTRY_TYPE_SOLUTION else 1.0
         prov_baru = normalisasi_provenance(item.get("provenance"), 0)
         conn.execute("UPDATE laci_arsip SET is_stale = 1 WHERE id = ?", (old_id,))
-        cur = conn.execute(
-            """
-            INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, is_stale, provenance, salience)
-            VALUES (?, ?, ?, 0.75, 0, ?, ?)
-            """,
-            (kode_proyek, tag_final, solusi, prov_baru, sal_baru),
-        )
+        if has_type_col:
+            cur = conn.execute(
+                """
+                INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, is_stale, provenance, salience, entry_type)
+                VALUES (?, ?, ?, 0.75, 0, ?, ?, ?)
+                """,
+                (kode_proyek, tag_final, solusi, prov_baru, sal_baru, entry_type),
+            )
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, is_stale, provenance, salience)
+                VALUES (?, ?, ?, 0.75, 0, ?, ?)
+                """,
+                (kode_proyek, tag_final, solusi, prov_baru, sal_baru),
+            )
         new_id = int(cur.lastrowid)
         if sync_vektor:
             simpan_vektor_solusi(conn, new_id, tag_final, solusi)
@@ -542,6 +616,7 @@ def simpan_arsip_deduplikasi(
             "aksi": "INSERT",
             "id": new_id,
             "alasan": alasan,
+            "entry_type": entry_type,
             "supersedes_id": old_id,
             "tag_masalah": tag_final,
             "solusi_paten": solusi,
@@ -553,8 +628,8 @@ def simpan_arsip_deduplikasi(
             return
         try:
             ada = conn.execute(
-                "SELECT 1 FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
-                (target_id, kode_proyek),
+                f"SELECT 1 FROM laci_arsip WHERE id = ? AND kode_proyek = ? {type_where}",
+                (target_id, kode_proyek, *type_params),
             ).fetchone()
             if ada is None:
                 return
@@ -590,6 +665,7 @@ def simpan_arsip_deduplikasi(
             "aksi": "UPDATE",
             "id": row_id,
             "alasan": alasan,
+            "entry_type": entry_type,
             "jaccard": skor,
             "irisan": irisan,
             "tag_masalah": ", ".join(gabungan),
@@ -599,14 +675,14 @@ def simpan_arsip_deduplikasi(
     target_int = parse_id_solusi_aman(item.get("id_arsip_target"))
     if target_int is not None:
         row = conn.execute(
-            """
+            f"""
             SELECT id, tag_masalah, solusi_paten,
                    COALESCE(confidence, 0.7) AS confidence,
                    COALESCE(is_stale, 0) AS is_stale,
                    COALESCE(salience, 1.0) AS salience
-            FROM laci_arsip WHERE id = ? AND kode_proyek = ?
+            FROM laci_arsip WHERE id = ? AND kode_proyek = ? {type_where}
             """,
-            (target_int, kode_proyek),
+            (target_int, kode_proyek, *type_params),
         ).fetchone()
         if row is not None:
             return _update(row, "id_arsip_target")
@@ -618,14 +694,14 @@ def simpan_arsip_deduplikasi(
     terbaik_aktif: tuple[float, int, sqlite3.Row] | None = None
     terbaik_usang: tuple[float, int, sqlite3.Row] | None = None
     for row in conn.execute(
-        """
+        f"""
         SELECT id, tag_masalah, solusi_paten,
                COALESCE(confidence, 0.7) AS confidence,
                COALESCE(is_stale, 0) AS is_stale,
                COALESCE(salience, 1.0) AS salience
-        FROM laci_arsip WHERE kode_proyek = ?
+        FROM laci_arsip WHERE kode_proyek = ? {type_where}
         """,
-        (kode_proyek,),
+        (kode_proyek, *type_params),
     ):
         set_lama_all = set(normalisasi_tag(row["tag_masalah"]))
         set_lama = (set_lama_all - _TAG_GENERIK_DEDUP) or set_lama_all
@@ -648,14 +724,23 @@ def simpan_arsip_deduplikasi(
     except (TypeError, ValueError):
         conf_awal = 0.7
     prov_awal = normalisasi_provenance(item.get("provenance"), 0)
-    sal_awal = normalisasi_salience(item.get("salience", 1.0))
-    cur = conn.execute(
-        """
-        INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, provenance, salience)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        (kode_proyek, ", ".join(tags_baru), solusi, conf_awal, prov_awal, sal_awal),
-    )
+    sal_awal = normalisasi_salience(item.get("salience", 1.0)) if entry_type == ENTRY_TYPE_SOLUTION else 1.0
+    if has_type_col:
+        cur = conn.execute(
+            """
+            INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, provenance, salience, entry_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (kode_proyek, ", ".join(tags_baru), solusi, conf_awal, prov_awal, sal_awal, entry_type),
+        )
+    else:
+        cur = conn.execute(
+            """
+            INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, confidence, provenance, salience)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (kode_proyek, ", ".join(tags_baru), solusi, conf_awal, prov_awal, sal_awal),
+        )
     new_id = int(cur.lastrowid)
     if sync_vektor:
         simpan_vektor_solusi(conn, new_id, ", ".join(tags_baru), solusi)
@@ -663,7 +748,13 @@ def simpan_arsip_deduplikasi(
     _catat_relasi_aman(new_id, item.get("supersedes_id"), "SUPERSEDED")
     _catat_relasi_aman(new_id, item.get("caused_by_id"), "CAUSED_BY")
 
-    return {"aksi": "INSERT", "id": new_id, "alasan": "solusi baru", "tag_masalah": ", ".join(tags_baru)}
+    return {
+        "aksi": "INSERT",
+        "id": new_id,
+        "alasan": "solusi baru",
+        "entry_type": entry_type,
+        "tag_masalah": ", ".join(tags_baru),
+    }
 
 
 def _path_workspace_diizinkan(path_ws: Path) -> bool:
@@ -1129,13 +1220,20 @@ def ekspor_memori_tim(
         return None
 
     try:
+        caps_exp = laci_capabilities(conn)
+        type_exp_clause = (
+            f"AND COALESCE(entry_type, '{ENTRY_TYPE_SOLUTION}') = '{ENTRY_TYPE_SOLUTION}'"
+            if caps_exp["has_entry_type"]
+            else ""
+        )
         rows_arsip = conn.execute(
-            """
+            f"""
             SELECT tag_masalah, solusi_paten, COALESCE(confidence, 0.7) AS confidence
             FROM laci_arsip
             WHERE kode_proyek = ?
               AND COALESCE(is_stale, 0) = 0
               AND COALESCE(confidence, 0.7) >= 0.70
+              {type_exp_clause}
             ORDER BY tag_masalah ASC, id ASC
             """,
             (kode,),

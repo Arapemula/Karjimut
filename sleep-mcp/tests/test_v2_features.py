@@ -1069,7 +1069,7 @@ def test_team_memory_schema_allowlist_and_audit(tmp_path, monkeypatch):
         {
             "schema_version": 1,
             "kode_proyek": "app-x",
-            "ringkasan_inti": "A" * 8001,
+            "ringkasan_inti": "A" * 32001,
             "arsip_solusi": [],
         }
     )

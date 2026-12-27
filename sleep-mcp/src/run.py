@@ -851,7 +851,106 @@ def menu_interaktif() -> None:
         time.sleep(0.5)
 
 
+def jalankan_cleanup_cli(argv: list[str]) -> int:
+    """Subparser terisolasi `karjimut cleanup` (default --dry-run, --apply + backup WAL)."""
+    parser = argparse.ArgumentParser(
+        prog="karjimut cleanup",
+        description="Elastic Memory Hygiene: bersihkan duplikat KTP, noise Struktur:, & klasifikasi Laci Arsip secara aman.",
+    )
+    parser.add_argument("--project", type=str, default=None, help="Kode proyek target (default: nama folder workspace)")
+    parser.add_argument("--all", action="store_true", help="Jalankan pada seluruh proyek di database")
+    parser.add_argument("--workspace", type=str, default=None, help="Path workspace proyek (default: direktori saat ini)")
+    parser.add_argument("--db-path", type=str, default=None, help="Path database SQLite opsional")
+    parser.add_argument("--backup-dir", type=str, default=None, help="Direktori penyimpanan backup WAL sebelum --apply")
+    parser.add_argument("--apply", action="store_true", help="Terapkan perubahan (tanpa flag ini berjalan dalam mode --dry-run)")
+    parser.add_argument("--json", action="store_true", help="Keluarkan ringkasan dalam format JSON")
+    args = parser.parse_args(argv)
+
+    try:
+        from .config import get_settings
+        from .db import daftar_proyek, koneksi, normalisasi_kode_proyek
+        from .services import eksekusi_cleanup_proyek
+    except ImportError:
+        from src.config import get_settings
+        from src.db import daftar_proyek, koneksi, normalisasi_kode_proyek
+        from src.services import eksekusi_cleanup_proyek
+
+    db_target = args.db_path or get_settings().db_path
+    ws_path = str(Path(args.workspace).resolve()) if args.workspace else str(Path.cwd().resolve())
+
+    if args.all:
+        with koneksi(db_target) as conn:
+            proyek_list = daftar_proyek(conn)
+    elif args.project:
+        proyek_list = [normalisasi_kode_proyek(args.project)]
+    else:
+        proyek_list = [normalisasi_kode_proyek(Path(ws_path).name)]
+
+    if not proyek_list:
+        print("[Karjimut Cleanup] Tidak ada proyek yang ditemukan pada database.")
+        return 0
+
+    hasil_semua: list[dict[str, object]] = []
+    exit_code = 0
+    for kode in proyek_list:
+        try:
+            res = eksekusi_cleanup_proyek(
+                db_target,
+                kode,
+                path_workspace=ws_path if not args.all else None,
+                backup_dir=args.backup_dir,
+                apply=bool(args.apply),
+            )
+            hasil_semua.append(res)
+        except RuntimeError as exc:
+            exit_code = 1
+            if args.json:
+                hasil_semua.append({"kode_proyek": kode, "error": str(exc)})
+            else:
+                print(f"[DIBATALKAN] {exc}")
+
+    if args.json:
+        print(json.dumps(hasil_semua if len(hasil_semua) != 1 else hasil_semua[0], ensure_ascii=False, indent=2))
+        return exit_code
+
+    mode_lbl = "APPLY" if args.apply else "DRY-RUN (tidak ada perubahan ditulis)"
+    for res in hasil_semua:
+        ktp = res["ktp"]
+        print(f"\n=== Karjimut Cleanup [{mode_lbl}] — Proyek: {res['kode_proyek']} ===")
+        print(
+            f"  KTP Aturan : {ktp['rules_before']} -> {ktp['rules_after']} "
+            f"(dilebur: {ktp['rules_merged']}, changelog dibuang: {ktp['changelog_dropped']})"
+        )
+        if ktp["struktur_pruned"]:
+            print(f"  Struktur dibuang ({len(ktp['struktur_pruned'])}): {', '.join(ktp['struktur_pruned'][:8])}")
+        if ktp["polarity_conflicts"]:
+            print(f"  Konflik polaritas terdeteksi ({len(ktp['polarity_conflicts'])} — tidak dihapus otomatis):")
+            for c in ktp["polarity_conflicts"][:5]:
+                print(f"    - Aturan #{c['index_a']} ({c['polarity_a']}) vs #{c['index_b']} ({c['polarity_b']}): {', '.join(c['shared_tokens'])}")
+        print(
+            f"  Laci Arsip : dipindai={res['laci_scanned']} | soft-stale={len(res['laci_to_stale'])} | "
+            f"retype DECISION={len(res['laci_to_decision'])} | klausa efemeral dibersihkan={len(res['laci_text_cleaned'])}"
+        )
+        for item in res["laci_to_stale"][:5]:
+            print(f"    [SOFT-STALE] #{item['id']} ({item['tag_masalah']}): {item['preview']}")
+        for item in res["laci_to_decision"][:5]:
+            print(f"    [RETYPE -> {item['to_type']}] #{item['id']} ({item['tag_masalah']}): {item['preview']}")
+        if res.get("backup_path"):
+            print(f"  Backup WAL : {res['backup_path']}")
+            print(f"  Restore    : copy \"{res['backup_path']}\" \"{db_target}\"")
+        if res.get("team_exported_path"):
+            print(f"  Team Sync  : {res['team_exported_path']}")
+        if res.get("team_sync_warning"):
+            print(f"  {res['team_sync_warning']}")
+        if not args.apply and res["has_changes"]:
+            print(f"  -> Jalankan `karjimut cleanup --project {res['kode_proyek']} --apply` untuk menerapkan.")
+    return exit_code
+
+
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "cleanup":
+        sys.exit(jalankan_cleanup_cli(sys.argv[2:]))
+
     if len(sys.argv) >= 2 and sys.argv[1] == "shield":
         try:
             from .context_shield.cli import main as shield_main
@@ -876,7 +975,7 @@ def main() -> None:
                 from karjimut import __app_name__, __version__
             except Exception:
                 __app_name__ = "Karjimut"
-                __version__ = "2.2.2"
+                __version__ = "2.3.0"
 
     parser = argparse.ArgumentParser(description="Karjimut One-Step Runner")
     parser.add_argument(
@@ -897,6 +996,7 @@ def main() -> None:
             "mcp",
             "shield",
             "map",
+            "cleanup",
             "setup",
             "setup-ide",
             "team-key",

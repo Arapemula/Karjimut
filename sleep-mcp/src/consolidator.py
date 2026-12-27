@@ -42,7 +42,7 @@ from .config import (
     get_settings,
     setup_logging,
 )
-from .db import catat_metrik, koneksi, normalisasi_kode_proyek, transaksi
+from .db import catat_metrik, koneksi, laci_capabilities, normalisasi_kode_proyek, transaksi
 from .embedding import sinkron_vektor_laci_arsip
 from .ktp_manager import (
     identitas_bermakna,
@@ -109,6 +109,10 @@ class HasilKonsolidasi:
     versi_ktp: int = 0
     arsip_insert: int = 0
     arsip_update: int = 0
+    arsip_skipped: int = 0
+    rules_merged: int = 0
+    struktur_pruned: int = 0
+    polarity_conflicts: int = 0
     detail_arsip: list[dict[str, Any]] = field(default_factory=list)
     drift_audit: dict[str, Any] = field(default_factory=dict)
     durasi_detik: float = 0.0
@@ -216,9 +220,11 @@ def ambil_konteks(conn: sqlite3.Connection, kode_proyek: str, batch_ids: list[in
     ktp_row = conn.execute(
         "SELECT ringkasan_inti, versi_ktp FROM ktp_proyek WHERE kode_proyek = ?", (kode_proyek,)
     ).fetchone()
+    caps = laci_capabilities(conn)
+    et_sel = "COALESCE(entry_type, 'SOLUTION') AS entry_type" if caps["has_entry_type"] else "'SOLUTION' AS entry_type"
     arsip_rows = conn.execute(
-        """
-        SELECT id, tag_masalah, solusi_paten
+        f"""
+        SELECT id, tag_masalah, solusi_paten, {et_sel}
         FROM laci_arsip
         WHERE kode_proyek = ? AND COALESCE(is_stale, 0) = 0
         ORDER BY COALESCE(confidence, 0.7) DESC, COALESCE(hit_count, 0) DESC, id DESC
@@ -303,6 +309,10 @@ def jalankan_sleep_cycle(
                 hasil.ktp_baru = info_ktp["ringkasan_inti"]
                 hasil.jumlah_token_ktp = info_ktp["jumlah_token"]
                 hasil.versi_ktp = info_ktp["versi_ktp"]
+                h_stats = info_ktp.get("hygiene_stats") or {}
+                hasil.rules_merged = int(h_stats.get("rules_merged", 0))
+                hasil.struktur_pruned = int(h_stats.get("struktur_pruned", 0))
+                hasil.polarity_conflicts = int(h_stats.get("polarity_conflicts_count", 0))
 
                 for item in distilat["arsip_solusi"]:
                     detail = simpan_arsip_deduplikasi(conn, kode, item, sync_vektor=False)
@@ -311,6 +321,8 @@ def jalankan_sleep_cycle(
                         hasil.arsip_insert += 1
                     elif detail["aksi"] == "UPDATE":
                         hasil.arsip_update += 1
+                    elif detail["aksi"] == "SKIP":
+                        hasil.arsip_skipped += 1
 
                 conn.execute(
                     f"UPDATE antrean_mentah SET status_rangkum = {STATUS_PROCESSED} "

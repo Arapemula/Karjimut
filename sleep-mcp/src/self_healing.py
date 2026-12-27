@@ -23,9 +23,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .archive_manager import _path_workspace_diizinkan
+from .archive_manager import ENTRY_TYPE_DECISION, _path_workspace_diizinkan, normalisasi_entry_type
 from .config import setup_logging
-from .db import normalisasi_kode_proyek, transaksi
+from .db import laci_capabilities, normalisasi_kode_proyek, transaksi
+from .ktp_hygiene import deteksi_konflik_polaritas, format_ringkas_konflik_polaritas
+from .ktp_manager import urai_ktp
 
 logger = setup_logging("sleep_mcp.self_healing")
 
@@ -606,12 +608,19 @@ def audit_drift_memori(
             "detail_ktp": [],
         }
 
+    caps_sh = laci_capabilities(conn)
+    et_sel_sh = (
+        "COALESCE(entry_type, 'SOLUTION') AS entry_type,"
+        if caps_sh["has_entry_type"]
+        else "'SOLUTION' AS entry_type,"
+    )
     solusi_rows = conn.execute(
-        """
+        f"""
         SELECT id, tag_masalah, solusi_paten,
                COALESCE(confidence, 0.7) AS confidence,
                COALESCE(miss_count, 0) AS miss_count,
                COALESCE(is_stale, 0) AS is_stale,
+               {et_sel_sh}
                COALESCE(catatan_evaluasi, '') AS catatan_evaluasi
         FROM laci_arsip
         WHERE kode_proyek = ?
@@ -653,8 +662,9 @@ def audit_drift_memori(
             ringkas_missing = ", ".join(missing[:4])
             marker = f"{_DRIFT_PREFIX} Referensi tidak ditemukan di kode: {ringkas_missing}. Verifikasi ulang sebelum dipakai."
             catatan_baru = _gabung_catatan_ast(catatan_lama, marker, max_len=400)
-            # Idempoten: penalti confidence hanya diterapkan sekali saat drift pertama terdeteksi
-            if sudah_drift:
+            is_decision = normalisasi_entry_type(row["entry_type"]) == ENTRY_TYPE_DECISION
+            # Idempoten: penalti confidence hanya untuk SOLUTION saat drift pertama; DECISION non-penalti
+            if sudah_drift or is_decision:
                 conf_baru = conf_lama
                 stale_baru = stale_lama
             else:
@@ -713,14 +723,20 @@ def audit_drift_memori(
     detail_ktp: list[str] = []
     ktp_drift_ringkas = ""
     if ktp_row is not None and str(ktp_row["ringkasan_inti"] or "").strip():
-        ev_ktp = evaluasi_drift_teks(str(ktp_row["ringkasan_inti"]), snap, workspace=ws)
+        ktp_str = str(ktp_row["ringkasan_inti"])
+        ev_ktp = evaluasi_drift_teks(ktp_str, snap, workspace=ws)
         ktp_missing = ev_ktp["missing_files"] + [f"{s}()" for s in ev_ktp["missing_symbols"]]
+        bagian_ringkas: list[str] = []
         if ktp_missing:
             detail_ktp = ktp_missing[:6]
-            ktp_drift_ringkas = (
+            bagian_ringkas.append(
                 f"KTP menyebut referensi tidak ditemukan di kode aktual ({', '.join(ktp_missing[:4])}); "
                 f"verifikasi file aktif sebelum mengandalkan aturan terkait."
             )
+        konflik_ktp = deteksi_konflik_polaritas(urai_ktp(ktp_str, kode)["aturan"])
+        if konflik_ktp:
+            bagian_ringkas.append(format_ringkas_konflik_polaritas(konflik_ktp))
+        ktp_drift_ringkas = " ".join(bagian_ringkas)
 
     with transaksi(conn):
         for conf_baru, stale_baru, catatan_baru, sid in updates_solusi:

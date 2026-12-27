@@ -30,7 +30,7 @@
 </div>
 
 > [!TIP]
-> **New in v2.2:** Brain-inspired memory upgrades — proven fixes stay sharp longer (**adaptive recall decay**), solutions clearly show **Verified vs. Inferred** proof status, hard-won fixes rise to the top, and `karjimut map --open` exports a 100% offline interactive memory map. Also includes **Context Shield** and **Self-Healing Memory**.
+> **New in v2.3:** Self-cleaning memory & stricter project isolation — your project brief stays flexible yet free of duplicate rules and stale folder clutter, architectural decisions stay clearly separated from bug fixes, cross-project recall is opt-in so unrelated repos never bleed in, and `karjimut cleanup --project <name>` previews or cleans up old memory safely with automatic backups.
 
 ---
 
@@ -174,6 +174,7 @@ Want a visual dashboard to see what your AI remembers, edit rules in plain Engli
 karjimut                             # Open Desktop Control Center
 karjimut setup                       # Connect all supported AI editors
 karjimut map --open                  # Export & open interactive offline memory map
+karjimut cleanup --project <name>    # Preview or safely clean up project memory
 karjimut shield index                # Build/refresh your workspace code map
 karjimut shield preflight <file>     # Preview smart map & affected files
 karjimut shield exec -- <command>    # Run commands with clutter-free output

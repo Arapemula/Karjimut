@@ -23,8 +23,10 @@ from pathlib import Path
 from typing import Any
 
 from .archive_manager import (
+    ENTRY_TYPE_DECISION,
     _path_workspace_diizinkan,
     hitung_stabilitas_ebbinghaus,
+    normalisasi_entry_type,
     normalisasi_provenance,
     normalisasi_salience,
 )
@@ -305,6 +307,7 @@ def kumpulkan_data_peta_memori(
             prov_sel = "provenance" if "provenance" in cols_laci else "NULL AS provenance"
             sal_sel = "COALESCE(salience, 1.0) AS salience" if "salience" in cols_laci else "1.0 AS salience"
             cat_sel = "COALESCE(catatan_evaluasi, '') AS catatan_evaluasi" if "catatan_evaluasi" in cols_laci else "'' AS catatan_evaluasi"
+            et_sel = "COALESCE(entry_type, 'SOLUTION') AS entry_type" if "entry_type" in cols_laci else "'SOLUTION' AS entry_type"
             rows_raw = conn.execute(
                 f"""
                 SELECT id, tag_masalah, solusi_paten,
@@ -312,7 +315,7 @@ def kumpulkan_data_peta_memori(
                        COALESCE(hit_count, 0) AS hit_count,
                        COALESCE(miss_count, 0) AS miss_count,
                        COALESCE(is_stale, 0) AS is_stale,
-                       {cat_sel}, {prov_sel}, {sal_sel},
+                       {cat_sel}, {prov_sel}, {sal_sel}, {et_sel},
                        waktu_dibuat, last_hit
                 FROM laci_arsip
                 WHERE kode_proyek = ?
@@ -515,6 +518,7 @@ def kumpulkan_data_peta_memori(
     # 7. Tambahkan Node Solusi + Statistik
     count_verified = 0
     count_inferred = 0
+    count_decisions = 0
     count_drift = 0
     count_stale = 0
     count_drift_or_stale = 0
@@ -523,6 +527,7 @@ def kumpulkan_data_peta_memori(
     for r in solusi_rows:
         sid = int(r["id"])
         nid = f"sol:{sid}"
+        entry_type = normalisasi_entry_type(r.get("entry_type"))
         conf = round(float(r["confidence"]), 2)
         hits = int(r["hit_count"])
         misses = int(r["miss_count"])
@@ -533,7 +538,9 @@ def kumpulkan_data_peta_memori(
         sal = normalisasi_salience(r.get("salience"))
         stab = hitung_stabilitas_ebbinghaus(hits, sal)
 
-        if prov == "VERIFIED":
+        if entry_type == ENTRY_TYPE_DECISION:
+            count_decisions += 1
+        elif prov == "VERIFIED":
             count_verified += 1
         else:
             count_inferred += 1
@@ -548,6 +555,8 @@ def kumpulkan_data_peta_memori(
             status = "drift"
         elif stale:
             status = "stale"
+        elif entry_type == ENTRY_TYPE_DECISION:
+            status = "decision"
         elif prov == "VERIFIED":
             status = "verified"
         else:
@@ -560,10 +569,11 @@ def kumpulkan_data_peta_memori(
             {
                 "id": nid,
                 "type": "solution",
+                "entry_type": entry_type,
                 "status": status,
-                "provenance": prov,
+                "provenance": "DECISION" if entry_type == ENTRY_TYPE_DECISION else prov,
                 "label": f"#{sid} {first_tag}",
-                "title": f"Solusi #{sid}",
+                "title": f"{'Keputusan' if entry_type == ENTRY_TYPE_DECISION else 'Solusi'} #{sid}",
                 "tags": tags,
                 "text": str(r["solusi_paten"] or ""),
                 "confidence": conf,
@@ -733,6 +743,7 @@ def kumpulkan_data_peta_memori(
             "solutions": len(solusi_rows),
             "verified": count_verified,
             "inferred": count_inferred,
+            "decisions": count_decisions,
             "drift": count_drift,
             "stale": count_stale,
             "drift_or_stale": count_drift_or_stale,
@@ -1487,6 +1498,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
   }
   .badge.verified { color: #6ee7b7; background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.34); }
   .badge.inferred { color: #67e8f9; background: rgba(34,211,238,0.11); border-color: rgba(34,211,238,0.3); }
+  .badge.decision { color: #a5b4fc; background: rgba(129,140,248,0.12); border-color: rgba(129,140,248,0.34); }
   .badge.drift, .badge.stale { color: #fcd34d; background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.34); }
   .badge.dead_end { color: #f9a8d4; background: rgba(236,72,153,0.13); border-color: rgba(236,72,153,0.36); }
   .badge.file { color: #93c5fd; background: rgba(59,130,246,0.12); border-color: rgba(59,130,246,0.34); }
@@ -1971,6 +1983,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     lime: "#a3e635",
     verified: "#34d399",
     inferred: "#22d3ee",
+    decision: "#818cf8",
     file: "#3b82f6",
     sky: "#60a5fa",
     rule: "#c084fc",
@@ -2046,6 +2059,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     if (n.status === "drift") return COL.amber;
     if (n.status === "stale") return COL.stale;
     if (n.type === "solution") {
+      if (n.entry_type === "DECISION" || n.status === "decision") return COL.decision;
       return n.provenance === "VERIFIED" ? COL.verified : COL.inferred;
     }
     if (n.type === "file") return COL.file;
@@ -2059,6 +2073,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     if (n.type === "solution") {
       if (n.has_drift) return "DRIFT";
       if (n.is_stale) return "STALE";
+      if (n.entry_type === "DECISION" || n.status === "decision") return "DECISION";
       return n.provenance === "VERIFIED" ? "VERIFIED" : "INFERRED";
     }
     if (n.type === "file") return "MODULE";

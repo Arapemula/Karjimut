@@ -421,6 +421,15 @@ def cari_solusi_ro(
             kode = _resolve_kode_ro(conn, kode_proyek, path_workspace=path_workspace)
             superseded_map = _peta_superseded_ro(conn)
             stale_clause = "" if include_stale else "AND COALESCE(a.is_stale, 0) = 0"
+            try:
+                laci_cols = {str(c["name"]) for c in conn.execute("PRAGMA table_info(laci_arsip)").fetchall()}
+            except sqlite3.Error:
+                laci_cols = set()
+            type_clause = (
+                "AND COALESCE(a.entry_type, 'SOLUTION') = 'SOLUTION'"
+                if "entry_type" in laci_cols
+                else ""
+            )
 
             # 1. Coba FTS5 BM25 lebih dulu
             rows: list[sqlite3.Row] = []
@@ -446,7 +455,7 @@ def cari_solusi_ro(
                                bm25(laci_arsip_fts) AS skor_bm25
                         FROM laci_arsip_fts f
                         JOIN laci_arsip a ON f.rowid = a.id
-                        WHERE laci_arsip_fts MATCH ? AND a.kode_proyek = ? {stale_clause}
+                        WHERE laci_arsip_fts MATCH ? AND a.kode_proyek = ? {stale_clause} {type_clause}
                         ORDER BY bm25(laci_arsip_fts) ASC, COALESCE(a.confidence, 0.7) DESC
                         LIMIT ?
                         """,
@@ -472,7 +481,7 @@ def cari_solusi_ro(
                            COALESCE(a.is_stale, 0) AS is_stale,
                            NULL AS skor_bm25
                     FROM laci_arsip a
-                    WHERE a.kode_proyek = ? {stale_clause}
+                    WHERE a.kode_proyek = ? {stale_clause} {type_clause}
                       AND ({' OR '.join(where_parts)})
                     ORDER BY COALESCE(a.confidence, 0.7) DESC, a.id DESC
                     LIMIT ?
