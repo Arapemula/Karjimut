@@ -636,6 +636,131 @@ class TestElasticMemoryHygieneAndIsolation(unittest.TestCase):
         payload["signature"] = hitung_signature_tim(payload, "rahasia-panjang-123")
         self.assertEqual(validasi_skema_team_memory(payload), [])
 
+    # ------------------------------------------------------------------
+    # 6. Perbaikan Minor & Upgrade GUI Desktop (v2.3.1)
+    # ------------------------------------------------------------------
+    def test_bridge_superseded_chain_excludes_decision_replacement(self) -> None:
+        with koneksi(self.db_path) as conn:
+            with transaksi(conn):
+                conn.execute(
+                    "INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, entry_type) "
+                    "VALUES (601, 'br-app', '#timeout, #http', 'Setel read timeout httpx 30 detik.', 'SOLUTION')"
+                )
+                conn.execute(
+                    "INSERT INTO laci_arsip (id, kode_proyek, tag_masalah, solusi_paten, entry_type) "
+                    "VALUES (602, 'br-app', '#timeout, #arsitektur', 'Diputuskan migrasi penuh ke klien async httpx untuk timeout stabil.', 'DECISION')"
+                )
+                conn.execute(
+                    "INSERT INTO relasi_solusi (source_id, target_id, relasi) VALUES (602, 601, 'SUPERSEDED')"
+                )
+
+        hits = cari_solusi_ro(Path(self.db_path), "br-app", "timeout httpx")
+        hit_ids = [int(h["id"]) for h in hits]
+        self.assertNotIn(602, hit_ids)
+        self.assertNotIn(601, hit_ids)
+
+    def test_services_crud_entry_type_and_gui_snapshot_v23(self) -> None:
+        from src.gui.app_gui import kumpulkan_snapshot_gui
+        from src.services import perbarui_solusi, tambah_solusi
+
+        with koneksi(self.db_path) as conn:
+            sid_sol = tambah_solusi(
+                conn,
+                "gui-v23",
+                "#sqlite, #wal",
+                "Gunakan busy_timeout=5000 untuk mencegah database is locked.",
+                entry_type="SOLUTION",
+            )
+            sid_dec = tambah_solusi(
+                conn,
+                "gui-v23",
+                "#arsitektur, #ktp",
+                "Diputuskan Elastic Core KTP_MAX_TOKENS=0 tetap default fleksibel.",
+                entry_type="DECISION",
+            )
+            upd = perbarui_solusi(
+                conn,
+                "gui-v23",
+                sid_sol,
+                "#sqlite, #wal, #lock",
+                "Gunakan WAL mode dan busy_timeout=5000 agar transaksi paralel aman.",
+                entry_type="SOLUTION",
+            )
+            self.assertEqual(upd["entry_type"], ENTRY_TYPE_SOLUTION)
+
+            with transaksi(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO ktp_proyek (kode_proyek, ringkasan_inti, jumlah_token, versi_ktp) "
+                    "VALUES ('gui-v23', ?, 40, 1)",
+                    (
+                        "Proyek gui-v23: Desktop Hub. Stack: Python, SQLite. "
+                        "Aturan: (1) Wajib pakai ORM SQLAlchemy; (2) Dilarang pakai ORM SQLAlchemy.",
+                    ),
+                )
+
+        snap = kumpulkan_snapshot_gui(self.db_path, "gui-v23", "", "id_desc", cari_eksternal=False)
+        self.assertEqual(snap["total_solusi"], 2)
+        self.assertEqual(snap["total_solutions"], 1)
+        self.assertEqual(snap["total_decisions"], 1)
+        self.assertEqual(len(snap["ktp_conflicts"]), 1)
+        self.assertFalse(snap["cari_eksternal"])
+        by_id = {int(r["id"]): r for r in snap["solusi_rows"]}
+        self.assertEqual(by_id[sid_sol]["entry_type"], ENTRY_TYPE_SOLUTION)
+        self.assertEqual(by_id[sid_dec]["entry_type"], ENTRY_TYPE_DECISION)
+
+    def test_gui_memory_settings_sync_and_cleanup_formatter(self) -> None:
+        from src.gui.cleanup_dialog import format_ringkasan_rencana_cleanup
+        from src.gui.key_detector import simpan_pengaturan_memori
+
+        tmp_env = self.tmp_path / ".env.test"
+        with patch.dict("os.environ", {}, clear=False):
+            saved = simpan_pengaturan_memori(
+                cross_project_search=True,
+                llm_max_output_tokens=100,  # harus diklamp minimal 512
+                ktp_max_tokens=-50,  # harus diklamp minimal 0
+                env_path=tmp_env,
+            )
+            self.assertTrue(saved["cross_project_search"])
+            self.assertEqual(saved["llm_max_output_tokens"], 512)
+            self.assertEqual(saved["ktp_max_tokens"], 0)
+            isi_env = tmp_env.read_text(encoding="utf-8")
+            self.assertIn("KARJIMUT_CROSS_PROJECT_SEARCH=true", isi_env)
+            self.assertIn("LLM_MAX_OUTPUT_TOKENS=512", isi_env)
+            self.assertIn("KTP_MAX_TOKENS=0", isi_env)
+
+            # Kembalikan ke default aman
+            saved2 = simpan_pengaturan_memori(
+                cross_project_search=False,
+                llm_max_output_tokens=4096,
+                ktp_max_tokens=0,
+                env_path=tmp_env,
+            )
+            self.assertFalse(saved2["cross_project_search"])
+
+        teks_plan = format_ringkasan_rencana_cleanup(
+            {
+                "ktp": {
+                    "exists": True,
+                    "rules_before": 5,
+                    "rules_after": 4,
+                    "rules_merged": 1,
+                    "changelog_dropped": 0,
+                    "struktur_pruned": ["tag v2.2.2"],
+                    "polarity_conflicts": [
+                        {"index_a": 1, "index_b": 2, "rule_a": "Wajib pakai X", "rule_b": "Dilarang pakai X"}
+                    ],
+                },
+                "laci_to_stale": [{"id": 10, "tag_masalah": "#release", "preview": "Sudah dipush"}],
+                "laci_to_decision": [],
+                "laci_text_cleaned": [],
+                "has_changes": True,
+                "team_sync_warning": "",
+            }
+        )
+        self.assertIn("tag v2.2.2", teks_plan)
+        self.assertIn("KONFLIK ATURAN", teks_plan)
+        self.assertIn("SOFT-STALE", teks_plan)
+
 
 if __name__ == "__main__":
     unittest.main()

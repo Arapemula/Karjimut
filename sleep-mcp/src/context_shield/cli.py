@@ -295,6 +295,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.de_cmd == "list":
+            if not sidecar_db.is_file():
+                print("[Dead-End] Kosong.")
+                return 0
             rel_filter = args.file
             if rel_filter:
                 try:
@@ -302,7 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except ValueError as exc:
                     print(f"[Context Shield Error] {exc}", file=sys.stderr)
                     return 1
-            with sidecar_conn(sidecar_db) as conn:
+            with sidecar_conn(sidecar_db, read_only=True) as conn:
                 items = list_dead_ends(conn, target_path=rel_filter, git_branch=args.branch, include_all=args.all)
             if not items:
                 print("[Dead-End] Kosong.")
@@ -327,8 +330,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "stats":
         ws = Path(args.workspace).resolve()
         sidecar_db = get_sidecar_db_path(ws, args.db)
-        with sidecar_conn(sidecar_db) as conn:
-            st = get_stats(conn)
+        if not sidecar_db.is_file():
+            st = {
+                "files_indexed": 0,
+                "symbols_indexed": 0,
+                "edges_indexed": 0,
+                "reexports_indexed": 0,
+                "co_change_pairs": 0,
+                "observations_count": 0,
+                "obs_auto_raw_count": 0,
+                "obs_raw_tokens": 0,
+                "obs_stub_tokens": 0,
+                "obs_tokens_saved": 0,
+                "obs_savings_pct": 0.0,
+                "dead_ends_active": 0,
+                "dead_ends_resolved": 0,
+            }
+        else:
+            with sidecar_conn(sidecar_db, read_only=True) as conn:
+                st = get_stats(conn)
         if args.json:
             print(json.dumps(st, ensure_ascii=False, indent=2))
         else:

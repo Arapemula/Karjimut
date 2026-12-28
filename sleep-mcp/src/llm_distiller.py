@@ -52,9 +52,9 @@ SYSTEM_PROMPT_CONSOLIDATOR = (
 )
 
 SYSTEM_PROMPT_KOMPRESI = (
-    "Kamu adalah kompresor KTP Proyek Karjimut (Elastic Core). Padatkan teks KTP Proyek berikut secara ringkas "
-    "dan efisien tanpa menghapus identitas, stack teknologi, direktori inti, dan seluruh aturan arsitektur wajib "
-    "proyek. Keluarkan semata-mata JSON valid: {\"ktp_proyek_baru\": \"...\"}."
+    "Kamu adalah kompresor KTP Proyek Karjimut (Mode Batas Token). Padatkan teks KTP Proyek berikut agar masuk "
+    "dalam target batas token yang diminta tanpa menghapus identitas proyek, stack teknologi, direktori inti, "
+    "dan aturan arsitektur wajib. Keluarkan semata-mata JSON valid: {\"ktp_proyek_baru\": \"...\"}."
 )
 
 
@@ -313,13 +313,17 @@ def distilasi(
             logger.info("KTP hasil LLM > %d token, menjalankan 1x retry kompresi.", s.ktp_max_tokens)
             try:
                 teks2, tp2, tc2 = panggil_llm_json(
-                    SYSTEM_PROMPT_KOMPRESI, f"[KTP Proyek]\n{hasil['ktp_proyek_baru']}", s
+                    SYSTEM_PROMPT_KOMPRESI,
+                    f"[Target Maksimal Token: {s.ktp_max_tokens}]\n[KTP Proyek]\n{hasil['ktp_proyek_baru']}",
+                    s,
                 )
                 tp += tp2
                 tc += tc2
                 kompres = ekstrak_json(teks2).get("ktp_proyek_baru")
                 if isinstance(kompres, str) and kompres.strip():
-                    hasil["ktp_proyek_baru"] = normalisasi_spasi(kompres)
+                    hasil["ktp_proyek_baru"] = normalisasi_spasi(
+                        bersihkan_injeksi_memori(sanitasi_pesan_error(kompres))
+                    )
             except (httpx.HTTPError, ValueError, KeyError) as exc:
                 logger.warning("Retry kompresi gagal (%s); memakai pemangkasan terstruktur.", sanitasi_pesan_error(exc))
         return "LLM", hasil, tp, tc

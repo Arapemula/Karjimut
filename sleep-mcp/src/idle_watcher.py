@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
-import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -135,10 +134,27 @@ def periksa_dan_konsolidasi_idle(db_path: str | None = None) -> list[dict[str, A
     timeout = settings.idle_timeout_seconds
     hasil_eksekusi: list[dict[str, Any]] = []
 
-    # Ambil kandidat proyek dengan status_rangkum = 0 dan belum ada batch aktif (status 1 yang belum stale)
-    # Menggunakan datetime('now', '-N seconds') pada SQLite UTC
+    # 0. Sapu zombie lock (status_rangkum=1 yang melewati stale_lock_minutes) meski pending == 0
+    # agar proyek tidak pernah terkunci permanen di status SLEEPING pasca-crash.
     stale_menit = settings.stale_lock_minutes
     with koneksi(db_path) as conn:
+        cur_sweep = conn.execute(
+            """
+            UPDATE antrean_mentah
+            SET status_rangkum = ?, waktu_kunci = NULL
+            WHERE status_rangkum = ?
+              AND (waktu_kunci IS NULL OR waktu_kunci <= datetime('now', ?))
+            """,
+            (STATUS_PENDING, STATUS_PROCESSING, f"-{int(stale_menit)} minutes"),
+        )
+        if cur_sweep.rowcount and cur_sweep.rowcount > 0:
+            conn.commit()
+            logger.warning(
+                "IdleWatcher menyapu %d zombie lock (status=1 > %d menit) kembali ke PENDING.",
+                cur_sweep.rowcount,
+                stale_menit,
+            )
+
         kandidat = conn.execute(
             """
             SELECT kode_proyek, MAX(waktu_masuk) as log_terakhir, COUNT(*) as jml_pending
@@ -215,6 +231,7 @@ class IdleWatcherDaemon:
 
     def __init__(self, db_path: str | None = None, interval: int | None = None) -> None:
         self.db_path = db_path
+        self._explicit_interval = interval
         self.interval = interval or get_settings().idle_poll_interval_seconds
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -244,7 +261,9 @@ class IdleWatcherDaemon:
                 periksa_dan_konsolidasi_idle(self.db_path)
             except Exception as exc:
                 logger.error("Error dalam periksa_dan_konsolidasi_idle: %s", exc)
-            self._stop_event.wait(self.interval)
+            wait_sec = self._explicit_interval or get_settings().idle_poll_interval_seconds
+            self.interval = wait_sec
+            self._stop_event.wait(wait_sec)
 
 
 def main() -> None:

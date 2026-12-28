@@ -15,6 +15,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .archive_manager import (
@@ -268,6 +269,24 @@ def jalankan_sleep_cycle(
     hasil = HasilKonsolidasi(kode_proyek=kode, status="NO_PENDING")
 
     with koneksi(db_path) as conn:
+        from .db import _ikuti_alias
+
+        kode = _ikuti_alias(conn, kode)
+        hasil.kode_proyek = kode
+        # Pra-impor team_memory.json (jika ada perubahan dari `git pull`) sebelum konsolidasi/ekspor
+        # agar hasil Sleep Cycle tidak pernah menimpa pembaruan tim yang baru ditarik.
+        try:
+            row_ws_pre = conn.execute(
+                "SELECT path_workspace FROM peta_workspace WHERE kode_proyek = ? ORDER BY waktu_dibuat DESC LIMIT 1",
+                (kode,),
+            ).fetchone()
+            if row_ws_pre and row_ws_pre["path_workspace"]:
+                ws_pre = Path(str(row_ws_pre["path_workspace"]))
+                if (ws_pre / ".karjimut" / "team_memory.json").is_file() or (ws_pre / ".sleep-mcp" / "team_memory.json").is_file():
+                    impor_memori_tim(conn, kode, str(ws_pre))
+        except Exception as exc_pre:
+            logger.debug("[%s] Pra-impor memori tim dilewati: %s", kode, exc_pre)
+
         with transaksi(conn):
             hasil.stale_lock_direset = sweep_stale_locks(conn, s.stale_lock_minutes)
             batch_ids, waktu_kunci = kunci_batch_atomik(conn, kode, batch_limit or s.sleep_batch_limit)
@@ -339,7 +358,7 @@ def jalankan_sleep_cycle(
 
             # Operasi berat (ONNX embedding, Self-Healing AST audit, & I/O file JSON tim)
             # dijalankan DI LUAR transaksi BEGIN IMMEDIATE agar tidak pernah menahan write-lock SQLite.
-            sinkron_vektor_laci_arsip(conn, limit=50)
+            sinkron_vektor_laci_arsip(conn, limit=200, kode_proyek=kode)
             if s.self_healing_enabled:
                 try:
                     hasil.drift_audit = audit_drift_memori(conn, kode)

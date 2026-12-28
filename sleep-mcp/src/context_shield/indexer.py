@@ -93,7 +93,7 @@ _REGEX_SYMBOL_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
     ),
 }
 
-_RE_JS_IMPORT = re.compile(r"""^\s*import\s+.*?\s+from\s+['"]([^'"]+)['"]""")
+_RE_JS_IMPORT = re.compile(r"""^\s*(?:import|export)\s+.*?\s+from\s+['"]([^'"]+)['"]""")
 
 
 def _sha1_text(teks: str) -> str:
@@ -556,11 +556,14 @@ def _rebuild_edges_reexports_and_ranks(
                 base_dir = Path(src).parent
                 rel_mod = (base_dir / mod).as_posix()
                 norm_mod = os.path.normpath(rel_mod).replace("\\", "/")
-                for ext in (".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.js"):
-                    cand = norm_mod + ext
-                    if cand in all_files:
-                        target = cand
-                        break
+                if norm_mod in all_files:
+                    target = norm_mod
+                else:
+                    for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"):
+                        cand = norm_mod + ext
+                        if cand in all_files:
+                            target = cand
+                            break
 
             if target and target != src:
                 sym = name if name else Path(target).stem
@@ -695,6 +698,24 @@ def mine_git_cochanges(
     except (OSError, subprocess.SubprocessError):
         return {"skipped": True, "reason": "git log timeout/error", "pairs": 0}
 
+    # Dukung workspace yang merupakan subdirektori di dalam repo Git (monorepo)
+    git_prefix = ""
+    try:
+        pref_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-prefix"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if pref_proc.returncode == 0:
+            git_prefix = pref_proc.stdout.strip().replace("\\", "/")
+            if git_prefix and not git_prefix.endswith("/"):
+                git_prefix += "/"
+    except (OSError, subprocess.SubprocessError):
+        git_prefix = ""
+
     now_ts = int(time.time())
     commits: list[tuple[int, list[str]]] = []
     cur_ts = now_ts
@@ -715,7 +736,11 @@ def mine_git_cochanges(
             cur_files = []
         else:
             norm = line.replace("\\", "/")
-            if (root / norm).is_file():
+            if git_prefix:
+                if not norm.startswith(git_prefix):
+                    continue
+                norm = norm[len(git_prefix):]
+            if norm and (root / norm).is_file():
                 if norm not in cur_files:
                     cur_files.append(norm)
     if cur_files:

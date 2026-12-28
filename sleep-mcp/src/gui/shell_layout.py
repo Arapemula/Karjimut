@@ -7,6 +7,7 @@ from typing import Any
 
 import customtkinter as ctk
 
+from .. import __version__
 from ..config import PROJECT_ROOT
 from .i18n import t
 from .key_detector import info_provider_aktif
@@ -172,12 +173,26 @@ class ShellLayoutMixin:
         brand_txt = ctk.CTkFrame(brand_row, fg_color="transparent")
         brand_txt.pack(side="left")
 
+        brand_title_row = ctk.CTkFrame(brand_txt, fg_color="transparent")
+        brand_title_row.pack(anchor="w")
+
         ctk.CTkLabel(
-            brand_txt,
+            brand_title_row,
             text="Karjimut",
             font=ctk.CTkFont(size=19, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).pack(anchor="w")
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            brand_title_row,
+            text=f"v{__version__}",
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
+            fg_color=BG_MINT_SOFT,
+            text_color=BRAND_TEAL,
+            corner_radius=6,
+            padx=5,
+            pady=1,
+        ).pack(side="left", padx=(6, 0))
 
         ctk.CTkLabel(
             brand_txt,
@@ -280,7 +295,42 @@ class ShellLayoutMixin:
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._trigger_sleep_sekarang,
         )
-        self.btn_trigger_sleep.pack(fill="x", padx=14, pady=(0, 12))
+        self.btn_trigger_sleep.pack(fill="x", padx=14, pady=(0, 8))
+
+        tools_row = ctk.CTkFrame(promo_card, fg_color="transparent")
+        tools_row.pack(fill="x", padx=14, pady=(0, 12))
+        tools_row.grid_columnconfigure(0, weight=1, uniform="stools")
+        tools_row.grid_columnconfigure(1, weight=1, uniform="stools")
+
+        self.btn_open_map = ctk.CTkButton(
+            tools_row,
+            text=t("btn_open_map"),
+            height=30,
+            corner_radius=8,
+            fg_color=BG_CARD,
+            hover_color="#D9F0E2",
+            text_color=BRAND_DARK,
+            border_width=1,
+            border_color=BORDER_MINT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self.buka_peta_memori_browser,
+        )
+        self.btn_open_map.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+
+        self.btn_open_cleanup = ctk.CTkButton(
+            tools_row,
+            text=t("btn_open_cleanup"),
+            height=30,
+            corner_radius=8,
+            fg_color=BG_CARD,
+            hover_color="#D9F0E2",
+            text_color=BRAND_DARK,
+            border_width=1,
+            border_color=BORDER_MINT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self.buka_dialog_cleanup,
+        )
+        self.btn_open_cleanup.grid(row=0, column=1, sticky="ew", padx=(3, 0))
 
     def _build_header(self) -> None:
         header = ctk.CTkFrame(
@@ -610,6 +660,9 @@ class ShellLayoutMixin:
         total_solusi: int,
         metrik: dict[str, Any],
         status_siklus: dict[str, Any],
+        *,
+        total_solutions: int | None = None,
+        total_decisions: int = 0,
     ) -> None:
         batas = self.settings.ktp_max_tokens
         if batas <= 0:
@@ -632,7 +685,11 @@ class ShellLayoutMixin:
                 self.lbl_kpi_ktp_val.configure(text=f"0 / {batas} Token")
                 self.lbl_kpi_ktp_sub.configure(text=t("kpi_core_sub", versi="-", pct=0))
 
-        self.lbl_kpi_solusi_val.configure(text=t("kpi_solusi_unit", count=total_solusi))
+        sol_only = total_solusi if total_solutions is None else int(total_solutions)
+        if total_decisions > 0:
+            self.lbl_kpi_solusi_val.configure(text=t("kpi_solusi_mix", sol=sol_only, dec=int(total_decisions)))
+        else:
+            self.lbl_kpi_solusi_val.configure(text=t("kpi_solusi_unit", count=total_solusi))
         self.lbl_kpi_solusi_sub.configure(
             text=t("kpi_solusi_sub", proyek=self.kode_proyek_aktif)
         )

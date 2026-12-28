@@ -31,17 +31,17 @@ except ImportError:
     _HAVE_SQLITE_VEC = False
 
 PRAGMA_KONEKSI: tuple[str, ...] = (
+    "PRAGMA busy_timeout=5000;",
     "PRAGMA journal_mode=WAL;",
     "PRAGMA synchronous=NORMAL;",
-    "PRAGMA busy_timeout=5000;",
     "PRAGMA foreign_keys=ON;",
 )
 
 # Setelah journal_mode=WAL terinisialisasi pada header file DB, koneksi berikutnya
 # cukup mengeksekusi PRAGMA sesi ringan tanpa memicu lock penulisan header WAL ulang.
 PRAGMA_SESI_CEPAT: tuple[str, ...] = (
-    "PRAGMA synchronous=NORMAL;",
     "PRAGMA busy_timeout=5000;",
+    "PRAGMA synchronous=NORMAL;",
     "PRAGMA foreign_keys=ON;",
 )
 
@@ -244,15 +244,23 @@ def normalisasi_kode_proyek(kode_proyek: str) -> str:
 
 
 def hash_path_workspace(path_workspace: str) -> str:
-    """Hash stabil (16 hex) dari path folder workspace (case-insensitive di Windows)."""
-    norm = os.path.normcase(os.path.normpath(str(path_workspace).strip())).replace("\\", "/").rstrip("/")
+    """Hash stabil (16 hex) dari path folder workspace kanonik (case-insensitive di Windows)."""
+    raw = str(path_workspace).strip()
+    try:
+        resolved = str(Path(raw).expanduser().resolve())
+    except OSError:
+        resolved = os.path.abspath(os.path.normpath(os.path.expanduser(raw)))
+    norm = os.path.normcase(os.path.normpath(resolved)).replace("\\", "/").rstrip("/")
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
 
 
 def _ikuti_alias(conn: sqlite3.Connection, kode: str) -> str:
     """Mengikuti rantai alias (maks. 5 lompatan) menuju kode proyek kanonik."""
     for _ in range(5):
-        row = conn.execute("SELECT kode_proyek FROM alias_proyek WHERE alias = ?", (kode,)).fetchone()
+        try:
+            row = conn.execute("SELECT kode_proyek FROM alias_proyek WHERE alias = ?", (kode,)).fetchone()
+        except sqlite3.OperationalError:
+            break
         if row is None or row["kode_proyek"] == kode:
             break
         kode = row["kode_proyek"]

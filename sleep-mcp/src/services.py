@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .archive_manager import (
+    ENTRY_TYPE_DECISION,
     ENTRY_TYPE_SOLUTION,
     ambil_team_secret,
     ekspor_memori_tim,
@@ -169,28 +170,43 @@ def simpan_ktp_manual(conn: sqlite3.Connection, kode_proyek: str, teks: str, max
 # ---------------------------------------------------------------------------
 # Laci Arsip Solusi (CRUD) dengan Sinkronisasi Vektor & Pembelajaran
 # ---------------------------------------------------------------------------
-def tambah_solusi(conn: sqlite3.Connection, kode_proyek: str, tag_masalah: str, solusi_paten: str) -> int:
+def tambah_solusi(
+    conn: sqlite3.Connection,
+    kode_proyek: str,
+    tag_masalah: str,
+    solusi_paten: str,
+    *,
+    entry_type: str = ENTRY_TYPE_SOLUTION,
+) -> int:
     from .log_parser import bersihkan_injeksi_memori
 
     kode = normalisasi_kode_proyek(kode_proyek)
     tags = normalisasi_tag(tag_masalah)
-    solusi = batasi_kalimat(bersihkan_injeksi_memori(solusi_paten), 2)
+    sol_bersih = bersihkan_injeksi_memori(solusi_paten)
+    solusi = batasi_kalimat(sol_bersih, 3 if "`" in sol_bersih else 2)
     if not tags or not solusi:
         raise ValueError("Tag masalah dan isi solusi wajib diisi.")
+    tipe = normalisasi_entry_type(entry_type)
     tag_str = ", ".join(tags)
     pre_vec = None
     aktif_backend = None
     try:
-        from .embedding import generate_embedding, get_active_embedding_backend, simpan_vektor_solusi
-        pre_vec = generate_embedding(f"{tag_str} {solusi}")
-        aktif_backend = get_active_embedding_backend()
+        from .embedding import generate_embedding_with_backend, simpan_vektor_solusi
+        pre_vec, aktif_backend = generate_embedding_with_backend(f"{tag_str} {solusi}")
     except Exception as exc:
         logger.debug("Precompute embedding tambah_solusi dilewati: %s", exc)
+    caps = laci_capabilities(conn)
     with transaksi(conn):
-        cur = conn.execute(
-            "INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, provenance) VALUES (?, ?, ?, 'VERIFIED')",
-            (kode, tag_str, solusi),
-        )
+        if caps["has_entry_type"]:
+            cur = conn.execute(
+                "INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, provenance, entry_type) VALUES (?, ?, ?, 'VERIFIED', ?)",
+                (kode, tag_str, solusi, tipe),
+            )
+        else:
+            cur = conn.execute(
+                "INSERT INTO laci_arsip (kode_proyek, tag_masalah, solusi_paten, provenance) VALUES (?, ?, ?, 'VERIFIED')",
+                (kode, tag_str, solusi),
+            )
         new_id = int(cur.lastrowid)
         if pre_vec is not None:
             try:
@@ -202,13 +218,20 @@ def tambah_solusi(conn: sqlite3.Connection, kode_proyek: str, tag_masalah: str, 
 
 
 def perbarui_solusi(
-    conn: sqlite3.Connection, kode_proyek: str, solusi_id: int, tag_masalah: str, solusi_paten: str
+    conn: sqlite3.Connection,
+    kode_proyek: str,
+    solusi_id: int,
+    tag_masalah: str,
+    solusi_paten: str,
+    *,
+    entry_type: str | None = None,
 ) -> dict[str, Any]:
     from .log_parser import bersihkan_injeksi_memori
 
     kode = normalisasi_kode_proyek(kode_proyek)
     tags = normalisasi_tag(tag_masalah)
-    solusi = batasi_kalimat(bersihkan_injeksi_memori(solusi_paten), 2)
+    sol_bersih = bersihkan_injeksi_memori(solusi_paten)
+    solusi = batasi_kalimat(sol_bersih, 3 if "`" in sol_bersih else 2)
     if not tags or not solusi:
         raise ValueError("Tag masalah dan isi solusi wajib diisi.")
     tag_str = ", ".join(tags)
@@ -216,35 +239,54 @@ def perbarui_solusi(
     pre_vec = None
     aktif_backend = None
     try:
-        from .embedding import generate_embedding, get_active_embedding_backend, simpan_vektor_solusi
-        pre_vec = generate_embedding(f"{tag_str} {solusi}")
-        aktif_backend = get_active_embedding_backend()
+        from .embedding import generate_embedding_with_backend, simpan_vektor_solusi
+        pre_vec, aktif_backend = generate_embedding_with_backend(f"{tag_str} {solusi}")
     except Exception as exc:
         logger.debug("Precompute embedding perbarui_solusi dilewati: %s", exc)
+    caps = laci_capabilities(conn)
     with transaksi(conn):
+        et_sel = ", COALESCE(entry_type, 'SOLUTION') AS entry_type" if caps["has_entry_type"] else ""
         row_old = conn.execute(
-            "SELECT COALESCE(catatan_evaluasi, '') AS catatan_evaluasi FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
+            f"SELECT COALESCE(catatan_evaluasi, '') AS catatan_evaluasi{et_sel} FROM laci_arsip WHERE id = ? AND kode_proyek = ?",
             (sid, kode),
         ).fetchone()
         if row_old is None:
             raise LookupError(f"Solusi #{solusi_id} tidak ditemukan pada proyek '{kode}'.")
         cat_bersih = _bersihkan_catatan_ast(str(row_old["catatan_evaluasi"] or ""))
-        conn.execute(
-            """
-            UPDATE laci_arsip
-            SET tag_masalah = ?, solusi_paten = ?, provenance = 'VERIFIED',
-                catatan_evaluasi = NULLIF(?, ''), waktu_dibuat = CURRENT_TIMESTAMP
-            WHERE id = ? AND kode_proyek = ?
-            """,
-            (tag_str, solusi, cat_bersih, sid, kode),
+        tipe_final = (
+            normalisasi_entry_type(entry_type)
+            if entry_type is not None
+            else normalisasi_entry_type(row_old["entry_type"] if caps["has_entry_type"] else ENTRY_TYPE_SOLUTION)
         )
+        if caps["has_entry_type"]:
+            conn.execute(
+                """
+                UPDATE laci_arsip
+                SET tag_masalah = ?, solusi_paten = ?, provenance = 'VERIFIED',
+                    entry_type = ?, embedding_backend = NULL,
+                    catatan_evaluasi = NULLIF(?, ''), waktu_dibuat = CURRENT_TIMESTAMP
+                WHERE id = ? AND kode_proyek = ?
+                """,
+                (tag_str, solusi, tipe_final, cat_bersih, sid, kode),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE laci_arsip
+                SET tag_masalah = ?, solusi_paten = ?, provenance = 'VERIFIED',
+                    embedding_backend = NULL,
+                    catatan_evaluasi = NULLIF(?, ''), waktu_dibuat = CURRENT_TIMESTAMP
+                WHERE id = ? AND kode_proyek = ?
+                """,
+                (tag_str, solusi, cat_bersih, sid, kode),
+            )
         if pre_vec is not None:
             try:
                 simpan_vektor_solusi(conn, sid, tag_str, solusi, precomputed_vec=pre_vec, backend=aktif_backend)
             except (sqlite3.Error, RuntimeError, ValueError, OSError) as exc:
                 logger.warning("Gagal memperbarui vektor untuk solusi #%d: %s", sid, exc)
     ekspor_memori_tim(conn, kode)
-    return {"id": sid, "kode_proyek": kode, "tag_masalah": tag_str, "solusi_paten": solusi}
+    return {"id": sid, "kode_proyek": kode, "tag_masalah": tag_str, "solusi_paten": solusi, "entry_type": tipe_final}
 
 
 def hapus_solusi(conn: sqlite3.Connection, kode_proyek: str, solusi_id: int) -> None:
@@ -435,6 +477,7 @@ def gabung_atau_ganti_nama_proyek(conn: sqlite3.Connection, sumber: str, target:
                 conn.execute("UPDATE audit_drift_memori SET kode_proyek = ? WHERE kode_proyek = ?", (dst, src))
         except sqlite3.Error:
             pass
+    ekspor_memori_tim(conn, dst)
     return {
         "sumber": src,
         "target": dst,
@@ -603,9 +646,11 @@ def rencanakan_cleanup_proyek(
 
     caps = laci_capabilities(conn)
     et_sel = "COALESCE(entry_type, 'SOLUTION') AS entry_type" if caps["has_entry_type"] else "'SOLUTION' AS entry_type"
+    prov_sel = "COALESCE(provenance, 'INFERRED') AS provenance" if caps["has_cognitive"] else "'INFERRED' AS provenance"
     rows = conn.execute(
         f"""
-        SELECT id, tag_masalah, solusi_paten, COALESCE(is_stale, 0) AS is_stale, {et_sel}
+        SELECT id, tag_masalah, solusi_paten, COALESCE(is_stale, 0) AS is_stale,
+               COALESCE(hit_count, 0) AS hit_count, {prov_sel}, {et_sel}
         FROM laci_arsip
         WHERE kode_proyek = ? AND COALESCE(is_stale, 0) = 0
         ORDER BY id ASC
@@ -622,12 +667,19 @@ def rencanakan_cleanup_proyek(
         tags = str(r["tag_masalah"] or "")
         teks_lama = str(r["solusi_paten"] or "")
         et_lama = normalisasi_entry_type(r["entry_type"])
+        prov_lama = str(r["provenance"] or "INFERRED").upper()
+        hits_lama = int(r["hit_count"] or 0)
         klas = klasifikasi_entri_laci(teks_lama, tags)
         if klas is None:
+            # Lindungi entri terverifikasi manual/terbukti (VERIFIED / hit_count>=1) agar tidak salah di-stale
+            # kecuali bila teksnya memang murni status rilis/changelog tanpa nilai teknis.
+            if prov_lama == "VERIFIED" and hits_lama >= 1 and et_lama == ENTRY_TYPE_DECISION:
+                continue
             laci_to_stale.append({"id": sid, "tag_masalah": tags, "preview": teks_lama[:120]})
             continue
         teks_bersih = bersihkan_klausa_efemeral(teks_lama)
-        if klas != et_lama:
+        # Hanya promosikan SOLUTION -> DECISION; JANGAN menurunkan DECISION eksplisit kembali ke SOLUTION
+        if et_lama == ENTRY_TYPE_SOLUTION and klas == ENTRY_TYPE_DECISION:
             laci_to_decision.append(
                 {"id": sid, "tag_masalah": tags, "from_type": et_lama, "to_type": klas, "preview": teks_bersih[:120]}
             )
@@ -731,15 +783,37 @@ def eksekusi_cleanup_proyek(
                 ada_audit = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_drift_memori'"
                 ).fetchone()
-                if ada_audit and ringkas_konflik:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO audit_drift_memori
-                            (kode_proyek, ktp_drift_ringkas, jumlah_solusi_drift, jumlah_ktp_drift, sumber_indeks, waktu_audit)
-                        VALUES (?, ?, 0, ?, 'HYGIENE', CURRENT_TIMESTAMP)
-                        """,
-                        (kode, ringkas_konflik, len(konflik)),
-                    )
+                if ada_audit:
+                    existing_audit = conn.execute(
+                        "SELECT ktp_drift_ringkas, jumlah_solusi_drift, jumlah_ktp_drift, sumber_indeks "
+                        "FROM audit_drift_memori WHERE kode_proyek = ?",
+                        (kode,),
+                    ).fetchone()
+                    if ringkas_konflik:
+                        # Jangan menimpa/menghapus temuan AST drift yang sudah ada!
+                        if existing_audit is not None and str(existing_audit["sumber_indeks"] or "").upper() != "HYGIENE":
+                            prev_txt = str(existing_audit["ktp_drift_ringkas"] or "").strip()
+                            prev_clean = prev_txt.split("Indikasi konflik polaritas")[0].strip()
+                            gab_txt = f"{prev_clean} {ringkas_konflik}".strip() if prev_clean else ringkas_konflik
+                            conn.execute(
+                                """
+                                UPDATE audit_drift_memori
+                                SET ktp_drift_ringkas = ?, waktu_audit = CURRENT_TIMESTAMP
+                                WHERE kode_proyek = ?
+                                """,
+                                (gab_txt, kode),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO audit_drift_memori
+                                    (kode_proyek, ktp_drift_ringkas, jumlah_solusi_drift, jumlah_ktp_drift, sumber_indeks, waktu_audit)
+                                VALUES (?, ?, 0, ?, 'HYGIENE', CURRENT_TIMESTAMP)
+                                """,
+                                (kode, ringkas_konflik, len(konflik)),
+                            )
+                    elif existing_audit is not None and str(existing_audit["sumber_indeks"] or "").upper() == "HYGIENE":
+                        conn.execute("DELETE FROM audit_drift_memori WHERE kode_proyek = ?", (kode,))
             except sqlite3.Error:
                 pass
 
@@ -752,7 +826,17 @@ def eksekusi_cleanup_proyek(
             logger.debug("Sinkron vektor pasca cleanup dilewati: %s", exc_vec)
 
         ws_eff = plan["workspace"] or path_workspace
-        exported_path = ekspor_memori_tim(conn, kode, ws_eff or None) or ""
+        # Hanya ekspor ulang team_memory.json bila workspace memang sudah mengaktifkan Team Sync
+        exported_path = ""
+        if ws_eff:
+            ws_p = Path(str(ws_eff))
+            team_aktif = (
+                (ws_p / ".karjimut" / "team_memory.json").is_file()
+                or (ws_p / ".sleep-mcp" / "team_memory.json").is_file()
+                or bool(ambil_team_secret(str(ws_p)))
+            )
+            if team_aktif:
+                exported_path = ekspor_memori_tim(conn, kode, str(ws_p), sinkron_legacy=False) or ""
         return {
             **plan,
             "applied": True,

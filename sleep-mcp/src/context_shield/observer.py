@@ -386,18 +386,28 @@ def store_raw_observation(
     git_ctx = get_git_context(ws)
 
     # Ambil daftar file impor langsung dari indeks bila tersedia agar env_fingerprint selaras
+    resolved_target = ""
     deps: list[str] = []
-    if target_path and sidecar_db.is_file():
-        norm_t = target_path.replace("\\", "/").lstrip("./")
-        with sidecar_conn(sidecar_db) as conn:
-            deps = [
-                str(r["target_path"])
-                for r in conn.execute(
-                    "SELECT DISTINCT target_path FROM edges WHERE source_path = ? AND edge_type = 'IMPORT' LIMIT 8",
-                    (norm_t,),
-                ).fetchall()
-            ]
-    current_fp = compute_env_fingerprint(ws, target_path, imported_files=deps, git_ctx=git_ctx)
+    if target_path:
+        try:
+            from .preflight import resolve_target_rel_path
+
+            resolved_target = resolve_target_rel_path(ws, target_path, sidecar_db)
+        except Exception:
+            norm_t = str(target_path).replace("\\", "/").strip()
+            while norm_t.startswith("./"):
+                norm_t = norm_t[2:]
+            resolved_target = norm_t.lstrip("/")
+        if resolved_target and sidecar_db.is_file():
+            with sidecar_conn(sidecar_db, read_only=True) as conn:
+                deps = [
+                    str(r["target_path"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT target_path FROM edges WHERE source_path = ? AND edge_type = 'IMPORT' LIMIT 8",
+                        (resolved_target,),
+                    ).fetchall()
+                ]
+    current_fp = compute_env_fingerprint(ws, resolved_target or target_path, imported_files=deps, git_ctx=git_ctx)
 
     # Persist log mentah ke disk (pola `tee`) setelah sanitasi secret & strip ANSI escape codes
     raw_clean = _strip_ansi(sanitasi_teks(raw_output))

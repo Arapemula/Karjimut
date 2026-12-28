@@ -179,8 +179,15 @@ class CodeSnapshot:
     partial_scan: bool = False
 
 
+def _strip_dot_slash(path_str: str) -> str:
+    norm = str(path_str or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _tambah_file_ke_snapshot(snap: CodeSnapshot, rel_path: str) -> None:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _strip_dot_slash(rel_path)
     if not norm:
         return
     snap.files.add(norm)
@@ -197,7 +204,7 @@ def _tambah_simbol_ke_snapshot(snap: CodeSnapshot, rel_path: str, name: str) -> 
     clean = str(name or "").strip()
     if not clean:
         return
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _strip_dot_slash(rel_path)
     snap.symbols_global.add(clean)
     fset = snap.symbols_by_file.setdefault(norm, set())
     fset.add(clean)
@@ -725,7 +732,10 @@ def audit_drift_memori(
     if ktp_row is not None and str(ktp_row["ringkasan_inti"] or "").strip():
         ktp_str = str(ktp_row["ringkasan_inti"])
         ev_ktp = evaluasi_drift_teks(ktp_str, snap, workspace=ws)
-        ktp_missing = ev_ktp["missing_files"] + [f"{s}()" for s in ev_ktp["missing_symbols"]]
+        # Hormati snap.partial_scan (>600 file tanpa sidecar) agar tidak memicu false-positive missing file
+        ktp_missing_files = [] if snap.partial_scan else ev_ktp["missing_files"]
+        ktp_missing_syms = [] if snap.partial_scan else ev_ktp["missing_symbols"]
+        ktp_missing = ktp_missing_files + [f"{s}()" for s in ktp_missing_syms]
         bagian_ringkas: list[str] = []
         if ktp_missing:
             detail_ktp = ktp_missing[:6]

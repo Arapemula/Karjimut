@@ -19,7 +19,6 @@ import re
 import subprocess
 import time
 import warnings
-from collections import defaultdict
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -188,7 +187,10 @@ def resolve_target_rel_path(workspace: Path, target: str, sidecar_db: Path) -> s
         except ValueError as exc:
             raise ValueError(f"File '{raw}' berada di luar workspace '{root}'.") from exc
 
-    norm = raw.replace("\\", "/").lstrip("./")
+    norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
     if (root / norm).is_file():
         return (root / norm).resolve().relative_to(root).as_posix()
 
@@ -276,6 +278,44 @@ def generate_preflight(
                     try:
                         if abs(float(frow["mtime"]) - float(full_file.stat().st_mtime)) > 1e-5:
                             needs_sync = True
+                    except OSError:
+                        pass
+                # Cek kesegaran lintas-workspace (HEAD git berubah atau file pemanggil lain berubah/ditambah)
+                if not needs_sync:
+                    try:
+                        git_now = get_git_context(ws)
+                        meta_row = conn.execute(
+                            "SELECT value FROM git_meta WHERE key = 'last_commit_sha'"
+                        ).fetchone()
+                        if git_now.get("head") and meta_row is not None and str(meta_row["value"])[:12] != str(git_now["head"])[:12]:
+                            needs_sync = True
+                    except Exception:
+                        pass
+                if not needs_sync:
+                    # Sampel cepat: periksa mtime pemanggil/dependen yang tercatat di graf + perubahan direktori target
+                    try:
+                        caller_rows = conn.execute(
+                            """
+                            SELECT DISTINCT f.rel_path, f.mtime
+                            FROM edges e
+                            JOIN files f ON f.rel_path = e.source_path
+                            WHERE e.target_path = ?
+                            LIMIT 25
+                            """,
+                            (rel_path,),
+                        ).fetchall()
+                        for cr in caller_rows:
+                            cp = ws / str(cr["rel_path"])
+                            if not cp.is_file() or abs(float(cr["mtime"]) - float(cp.stat().st_mtime)) > 1e-5:
+                                needs_sync = True
+                                break
+                        if not needs_sync:
+                            # Deteksi file baru di direktori yang sama atau di root workspace dibanding mtime indeks sidecar
+                            idx_mtime = float(sidecar_db.stat().st_mtime)
+                            for d_check in {full_file.parent, ws}:
+                                if d_check.is_dir() and float(d_check.stat().st_mtime) > idx_mtime + 0.5:
+                                    needs_sync = True
+                                    break
                     except OSError:
                         pass
         if needs_sync:
@@ -625,8 +665,10 @@ def generate_preflight(
         volatile_lines.append(f"LANDMINES ({len(landmines)} from Karjimut Vault RO):")
         for lm in landmines:
             rep = f" [replaced #{lm['supersedes_id']}]" if lm.get("supersedes_id") else ""
+            prov_lbl = f" | {lm['provenance']}" if lm.get("provenance") else ""
+            drift_lbl = " [AST_DRIFT]" if lm.get("has_drift") else ""
             volatile_lines.append(
-                f"  ! [#{lm['id']} | conf={lm['confidence']} | {lm['tag_masalah']}]{rep} {lm['solusi_paten']}"
+                f"  ! [#{lm['id']}{prov_lbl} | conf={lm['confidence']} | {lm['tag_masalah']}]{rep}{drift_lbl} {lm['solusi_paten']}"
             )
     else:
         volatile_lines.append("LANDMINES: (none)")

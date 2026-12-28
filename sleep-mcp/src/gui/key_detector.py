@@ -467,3 +467,33 @@ def terapkan_model(model_name: str, env_path: Path | None = None) -> None:
     """Menyimpan nama model terpilih ke ``.env`` dan ``os.environ`` aktif."""
     _update_env_file(env_path or ENV_FILE, {"LLM_MODEL_NAME": model_name})
     os.environ["LLM_MODEL_NAME"] = model_name
+
+
+def simpan_pengaturan_memori(
+    *,
+    cross_project_search: bool,
+    llm_max_output_tokens: int,
+    ktp_max_tokens: int = 0,
+    self_healing_enabled: bool | None = None,
+    env_path: Path | None = None,
+) -> dict[str, Any]:
+    """Menyimpan pengaturan Elastic Memory Hygiene & isolasi ke ``.env`` dan ``os.environ``."""
+    max_out = max(512, min(8192, int(llm_max_output_tokens)))
+    ktp_cap = max(0, int(ktp_max_tokens))
+    cross_val = bool(cross_project_search)
+    pasangan = {
+        "KARJIMUT_CROSS_PROJECT_SEARCH": "true" if cross_val else "false",
+        "LLM_MAX_OUTPUT_TOKENS": str(max_out),
+        "KTP_MAX_TOKENS": str(ktp_cap),
+    }
+    if self_healing_enabled is not None:
+        pasangan["KARJIMUT_SELF_HEALING"] = "true" if bool(self_healing_enabled) else "false"
+    _update_env_file(env_path or ENV_FILE, pasangan)
+    for k, v in pasangan.items():
+        os.environ[k] = v
+    return {
+        "cross_project_search": cross_val,
+        "llm_max_output_tokens": max_out,
+        "ktp_max_tokens": ktp_cap,
+        "self_healing_enabled": True if self_healing_enabled is None else bool(self_healing_enabled),
+    }

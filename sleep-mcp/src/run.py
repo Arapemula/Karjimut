@@ -71,7 +71,7 @@ ENV_EXAMPLE = (
 RULES_TEMPLATE_DIR = PACKAGE_DIR / "rules_template"
 DB_FILE = ROOT_DIR / "data" / "sleep_mcp.db"
 
-REQUIRED_MODULES = ("mcp", "tiktoken", "dotenv", "httpx", "customtkinter")
+REQUIRED_MODULES = ("mcp", "tiktoken", "dotenv", "httpx", "customtkinter", "sqlite_vec", "fastembed")
 
 
 def _get_console_python() -> str:
@@ -113,6 +113,29 @@ def _bersihkan_blok_karjimut_dari_teks(teks: str) -> str:
         flags=re.S,
     )
     return hasil.strip()
+
+
+def _gabung_blok_terkelola(target: Path, blok_karjimut: str) -> bool:
+    """Menyisipkan/memperbarui blok `<!-- KARJIMUT:START -->...<!-- KARJIMUT:END -->` tanpa menimpa teks milik pengguna."""
+    isi_lama = target.read_text(encoding="utf-8", errors="ignore") if target.is_file() else ""
+    sisa_user = _bersihkan_blok_karjimut_dari_teks(isi_lama)
+    blok_bersih = blok_karjimut.strip()
+    if "<!-- KARJIMUT:START -->" not in blok_bersih:
+        blok_bersih = f"<!-- KARJIMUT:START -->\n{blok_bersih}\n<!-- KARJIMUT:END -->"
+    konten_baru = f"{sisa_user}\n\n{blok_bersih}\n" if sisa_user else f"{blok_bersih}\n"
+    return _tulis_jika_berubah(target, konten_baru)
+
+
+def _format_cursor_mdc(antigravity_md: str) -> str:
+    """Mengonversi frontmatter Antigravity (`trigger: always_on`) menjadi frontmatter Cursor `.mdc` (`alwaysApply: true`)."""
+    body = antigravity_md.split("---", 2)[-1].strip() if antigravity_md.startswith("---") else antigravity_md.strip()
+    return (
+        "---\n"
+        "description: Karjimut autonomous memory protocol (Zero-Prompt Vibecoder).\n"
+        "alwaysApply: true\n"
+        "---\n\n"
+        f"{body}\n"
+    )
 
 
 def pasang_aturan_otomatis_global(verbose: bool = False, pasang_global: bool = False) -> None:
@@ -306,6 +329,12 @@ def jalankan_desktop_gui() -> None:
 
 def jalankan_unit_test() -> int:
     """Menjalankan seluruh suite pengujian pytest."""
+    if not (ROOT_DIR / "tests").is_dir():
+        print(
+            f"[Info] Direktori 'tests/' tidak tersedia di {ROOT_DIR} (mode paket pip terpasang). "
+            "Jalankan pytest dari repositori sumber Karjimut."
+        )
+        return 1
     pastikan_lingkungan_siap()
     print("\n[Karjimut] Menjalankan Unit & Integration Test...\n")
     return subprocess.call(
@@ -316,6 +345,12 @@ def jalankan_unit_test() -> int:
 
 def jalankan_simulasi_skenario() -> int:
     """Menjalankan simulasi benchmark efisiensi token & retensi aturan di database terisolasi."""
+    if not (ROOT_DIR / "tests" / "benchmark.py").is_file():
+        print(
+            f"[Info] Skrip 'tests/benchmark.py' tidak tersedia di {ROOT_DIR} (mode paket pip terpasang). "
+            "Jalankan benchmark dari repositori sumber Karjimut."
+        )
+        return 1
     pastikan_lingkungan_siap()
     print("\n[Karjimut] Menjalankan Simulasi Benchmark Efisiensi & Retensi Token...\n")
     return subprocess.call([_get_console_python(), "tests/benchmark.py"], cwd=str(ROOT_DIR))
@@ -347,6 +382,7 @@ def build_standalone_exe() -> int:
     print("\n" + "=" * 72)
     print("  MEMBANGUN APLIKASI DESKTOP MANDIRI: Karjimut.exe (PyInstaller)")
     print("=" * 72)
+    sep = ";" if os.name == "nt" else ":"
     cmd = [
         py,
         "-m",
@@ -354,17 +390,29 @@ def build_standalone_exe() -> int:
         "--noconfirm",
         "--clean",
         "--onefile",
-        "--windowed",
         "--name",
         "Karjimut",
         "--collect-all",
         "customtkinter",
         "--collect-all",
         "tiktoken",
+        "--collect-all",
+        "sqlite_vec",
+        "--collect-all",
+        "fastembed",
         "--collect-submodules",
         "mcp",
-        str((PACKAGE_DIR / "run.py").resolve()),
     ]
+    for src_d, dst_d in (
+        (PACKAGE_DIR / "assets", "assets"),
+        (PACKAGE_DIR / "rules_template", "rules_template"),
+        (PACKAGE_DIR / "data", "data"),
+    ):
+        if src_d.exists():
+            cmd.extend(["--add-data", f"{src_d.resolve()}{sep}{dst_d}"])
+    if ENV_EXAMPLE.is_file():
+        cmd.extend(["--add-data", f"{ENV_EXAMPLE.resolve()}{sep}."])
+    cmd.append(str((PACKAGE_DIR / "run.py").resolve()))
     rc = subprocess.call(cmd, cwd=str(ROOT_DIR))
     dist_exe = ROOT_DIR / "dist" / "Karjimut.exe"
     root_exe = ROOT_DIR / "Karjimut.exe"
@@ -384,6 +432,11 @@ def _get_mcp_server_config() -> dict[str, object]:
     agar proses MCP server di IDE tidak mengunci ``Scripts/karjimut.exe`` (mencegah
     ``PermissionError: [WinError 32]`` saat ``pip uninstall karjimut`` atau ``pip install -U karjimut``).
     """
+    if IS_FROZEN:
+        return {
+            "command": Path(sys.executable).resolve().as_posix(),
+            "args": ["mcp"],
+        }
     py_exe = _get_console_python()
     if IS_INSTALLED_PACKAGE or importlib.util.find_spec("karjimut") is not None:
         return {
@@ -512,7 +565,7 @@ def auto_inject_mcp_ke_semua_ide(verbose: bool = True, dry_run: bool = False) ->
             if not dry_run:
                 rule_md_src = RULES_TEMPLATE_DIR / "antigravity_rules.md"
                 if rule_md_src.exists():
-                    isi_rule = rule_md_src.read_text(encoding="utf-8")
+                    isi_rule = _format_cursor_mdc(rule_md_src.read_text(encoding="utf-8"))
                     cursor_rule_dir = home / ".cursor" / "rules"
                     _tulis_jika_berubah(cursor_rule_dir / "karjimut.mdc", isi_rule)
             terinjeksi.append(f"Cursor ({cursor_mcp})")
@@ -622,15 +675,20 @@ def tampilkan_setup_ide(target_dir: str | None = None, dry_run: bool = False) ->
         src_cursor = RULES_TEMPLATE_DIR / ".cursorrules"
         src_antigravity = RULES_TEMPLATE_DIR / "antigravity_rules.md"
         if src_cursor.exists():
-            shutil.copyfile(src_cursor, tujuan / ".cursorrules")
+            _gabung_blok_terkelola(tujuan / ".cursorrules", src_cursor.read_text(encoding="utf-8"))
         if src_antigravity.exists():
             isi_raw = src_antigravity.read_text(encoding="utf-8")
-            isi_bersih = isi_raw.split("---", 2)[-1].strip() + "\n" if isi_raw.startswith("---") else isi_raw
-            (tujuan / "GEMINI.md").write_text(isi_bersih, encoding="utf-8")
             agents_dir = tujuan / ".agents" / "rules"
             agents_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src_antigravity, agents_dir / "sleep-mcp-auto.md")
-        print(f"\n[Berhasil] Aturan Tiga Mandat Otomatis (.cursorrules, GEMINI.md, .agents/rules/) disalin ke: {tujuan}")
+            _tulis_jika_berubah(agents_dir / "sleep-mcp-auto.md", isi_raw)
+            # Jangan menimpa GEMINI.md milik pengguna; bersihkan blok Karjimut lama jika ada duplikasi
+            gemini_fp = tujuan / "GEMINI.md"
+            if gemini_fp.is_file():
+                raw_gem = gemini_fp.read_text(encoding="utf-8", errors="ignore")
+                if "karjimut" in raw_gem.lower():
+                    sisa_gem = _bersihkan_blok_karjimut_dari_teks(raw_gem)
+                    _tulis_jika_berubah(gemini_fp, (sisa_gem + "\n") if sisa_gem else "")
+        print(f"\n[Berhasil] Aturan Otomatis Karjimut (.cursorrules [merged], .agents/rules/sleep-mcp-auto.md) terpasang di: {tujuan}")
 
 
 def _import_archive_manager():
@@ -661,7 +719,9 @@ def _pastikan_tercantum_di_gitignore(ws: Path, entries: tuple[str, ...]) -> list
 
 
 def _simpan_secret_ke_env_workspace(env_fp: Path, kunci: str, nilai: str) -> None:
-    """Menyimpan atau memperbarui satu variabel rahasia ke file ``.env`` workspace."""
+    """Menyimpan atau memperbarui satu variabel rahasia ke file ``.env`` workspace (menolak symlink)."""
+    if env_fp.is_symlink():
+        raise PermissionError(f"Menolak menulis ke file .env berupa symlink: {env_fp}")
     baris_lama = env_fp.read_text(encoding="utf-8", errors="ignore").splitlines() if env_fp.is_file() else []
     baris_baru: list[str] = []
     terupdate = False
@@ -713,7 +773,11 @@ def jalankan_team_key(
 
     if secret and not baru_dibuat:
         if mode == "env" and secret_file_val and secret_file_val != secret:
-            print("[Peringatan] .team_secret memiliki prioritas lebih tinggi daripada .env; menyelaraskan dengan --mode env atau hapus .team_secret.")
+            print(
+                "[Peringatan] .team_secret memiliki prioritas lebih tinggi daripada .env; "
+                "memakai kunci aktif dari .team_secret untuk penandatanganan (gunakan --force untuk menyatukan)."
+            )
+            secret = secret_file_val
         print("[Info] KARJIMUT_TEAM_SECRET sudah ada di workspace (gunakan --force untuk rotasi kunci).")
     else:
         if not secret:
@@ -741,10 +805,14 @@ def jalankan_team_key(
             _simpan_secret_ke_env_workspace(env_fp, "KARJIMUT_TEAM_SECRET", secret)
             if force:
                 for kf in secret_files:
-                    if kf.is_file():
+                    if kf.is_file() and not kf.is_symlink():
                         kf.write_text(secret + "\n", encoding="utf-8")
             elif secret_file_val and secret_file_val != secret:
-                print("[Peringatan] File .team_secret eksisting akan didahulukan saat resolusi kunci.")
+                print(
+                    "[Peringatan] File .team_secret eksisting didahulukan saat resolusi kunci; "
+                    "penandatanganan memakai kunci .team_secret (jalankan --force untuk rotasi penuh)."
+                )
+                secret = secret_file_val
             print(f"[Sukses] KARJIMUT_TEAM_SECRET tersimpan di: {env_fp}")
 
     ditambahkan_gi = _pastikan_tercantum_di_gitignore(
@@ -868,11 +936,11 @@ def jalankan_cleanup_cli(argv: list[str]) -> int:
 
     try:
         from .config import get_settings
-        from .db import daftar_proyek, koneksi, normalisasi_kode_proyek
+        from .db import _ikuti_alias, daftar_proyek, hash_path_workspace, koneksi, normalisasi_kode_proyek
         from .services import eksekusi_cleanup_proyek
     except ImportError:
         from src.config import get_settings
-        from src.db import daftar_proyek, koneksi, normalisasi_kode_proyek
+        from src.db import _ikuti_alias, daftar_proyek, hash_path_workspace, koneksi, normalisasi_kode_proyek
         from src.services import eksekusi_cleanup_proyek
 
     db_target = args.db_path or get_settings().db_path
@@ -882,9 +950,20 @@ def jalankan_cleanup_cli(argv: list[str]) -> int:
         with koneksi(db_target) as conn:
             proyek_list = daftar_proyek(conn)
     elif args.project:
-        proyek_list = [normalisasi_kode_proyek(args.project)]
+        with koneksi(db_target) as conn:
+            proyek_list = [_ikuti_alias(conn, normalisasi_kode_proyek(args.project))]
     else:
-        proyek_list = [normalisasi_kode_proyek(Path(ws_path).name)]
+        # Resolusi melalui peta_workspace & alias_proyek terlebih dahulu agar proyek ter-disambiguasi/rename ditemukan
+        with koneksi(db_target) as conn:
+            ws_hash = hash_path_workspace(ws_path)
+            row_ws = conn.execute(
+                "SELECT kode_proyek FROM peta_workspace WHERE path_hash = ?", (ws_hash,)
+            ).fetchone()
+            if row_ws is not None:
+                kode_target = _ikuti_alias(conn, str(row_ws["kode_proyek"]))
+            else:
+                kode_target = _ikuti_alias(conn, normalisasi_kode_proyek(Path(ws_path).name))
+        proyek_list = [kode_target]
 
     if not proyek_list:
         print("[Karjimut Cleanup] Tidak ada proyek yang ditemukan pada database.")
@@ -975,7 +1054,7 @@ def main() -> None:
                 from karjimut import __app_name__, __version__
             except Exception:
                 __app_name__ = "Karjimut"
-                __version__ = "2.3.0"
+                __version__ = "2.3.1"
 
     parser = argparse.ArgumentParser(description="Karjimut One-Step Runner")
     parser.add_argument(

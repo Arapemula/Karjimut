@@ -41,7 +41,8 @@ class ProjectDialogsMixin:
             return
         try:
             kode = normalisasi_kode_proyek(input_nama)
-        except ValueError:
+        except ValueError as exc:
+            self.lbl_footer.configure(text=f"⚠️ Nama proyek tidak valid: {exc}", text_color=PILL_WARN_FG)
             return
         if kode not in self.daftar_proyek_tersedia:
             self.daftar_proyek_tersedia.insert(0, kode)
@@ -77,6 +78,7 @@ class ProjectDialogsMixin:
         self.kode_proyek_aktif = tujuan
         self._ktp_dirty = False
         self._last_data_signature = None
+        self._reset_form_solusi()
         self.pilih_halaman(self._halaman_aktif)
         self.lbl_footer.configure(
             text=f"✅ Proyek '{asal}' berhasil dialihkan/digabung ke '{tujuan}' (alias aktif).",
@@ -162,6 +164,7 @@ class ProjectDialogsMixin:
             self.opt_proyek.set(self.kode_proyek_aktif)
             self._ktp_dirty = False
             self._last_data_signature = None
+            self._reset_form_solusi()
             self.pilih_halaman(self._halaman_aktif)
             self.lbl_footer.configure(
                 text=f"🗑️ Proyek '{kode}' telah dihapus.",

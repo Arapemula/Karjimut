@@ -12,12 +12,14 @@ import logging
 import os
 import shutil
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 try:  # python-dotenv bersifat opsional saat runtime
-    from dotenv import load_dotenv
+    from dotenv import dotenv_values, load_dotenv
 except ImportError:  # pragma: no cover - dependensi wajib di requirements.txt
+    dotenv_values = None  # type: ignore[assignment]
     load_dotenv = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
@@ -112,9 +114,81 @@ IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
 PROJECT_ROOT: Path = tentukan_project_root()
 ENV_FILE: Path = PROJECT_ROOT / ".env"
 
+_DOTENV_LOCK = threading.Lock()
+_DOTENV_MTIME: float | None = None
+_DOTENV_SNAPSHOT: dict[str, str] = {}
+
+
+def _baca_snapshot_dotenv(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    if dotenv_values is not None:
+        try:
+            raw = dotenv_values(path)
+            return {str(k): str(v) for k, v in raw.items() if k and v is not None}
+        except Exception:
+            pass
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                out[k] = v
+    except OSError:
+        return {}
+    return out
+
+
+def sinkron_dotenv_jika_berubah(env_path: Path | None = None) -> bool:
+    """Sinkronisasi live ringan bila file `.env` diubah proses lain (mis. Desktop GUI <-> MCP Server).
+
+    Hanya memperbarui kunci yang nilainya benar-benar berubah pada file `.env` dibanding
+    snapshot terakhir, sehingga override `os.environ` in-process (mis. pytest `patch.dict`)
+    tidak pernah tertimpa.
+    """
+    global _DOTENV_MTIME, _DOTENV_SNAPSHOT
+    target = env_path or ENV_FILE
+    try:
+        mtime = target.stat().st_mtime if target.is_file() else None
+    except OSError:
+        return False
+
+    with _DOTENV_LOCK:
+        if mtime == _DOTENV_MTIME:
+            return False
+        baru = _baca_snapshot_dotenv(target)
+        lama = _DOTENV_SNAPSHOT
+        diubah = False
+        if _DOTENV_MTIME is None:
+            # Inisialisasi awal: override=False (pertahankan os.environ eksplisit)
+            for k, v in baru.items():
+                if k not in os.environ:
+                    os.environ[k] = v
+                    diubah = True
+        else:
+            # Perubahan live lintas proses: perbarui kunci yang berubah di .env
+            for k, v in baru.items():
+                if lama.get(k) != v:
+                    os.environ[k] = v
+                    diubah = True
+            for k, old_v in lama.items():
+                if k not in baru and os.environ.get(k) == old_v:
+                    os.environ.pop(k, None)
+                    diubah = True
+        _DOTENV_SNAPSHOT = baru
+        _DOTENV_MTIME = mtime
+        return diubah
+
+
 if load_dotenv is not None and ENV_FILE.exists():
     # override=False -> environment variable eksplisit (mis. dari pytest) menang.
     load_dotenv(ENV_FILE, override=False)
+sinkron_dotenv_jika_berubah()
 
 # Nilai jenis_aktivitas yang sah pada tabel log_metrik_token.
 AKTIVITAS_READ_KTP = "TOOL_READ_KTP"
@@ -138,7 +212,8 @@ def _env_str(name: str, default: str) -> str:
     value = os.environ.get(name)
     if value is None:
         return default
-    return value.strip()
+    cleaned = value.strip()
+    return cleaned if cleaned else default
 
 
 def _env_int(name: str, default: int, minimum: int | None = None) -> int:
@@ -259,7 +334,8 @@ def _resolve_provider_defaults(raw_prov: str, raw_key: str) -> tuple[str, str, s
 
 
 def get_settings() -> Settings:
-    """Membaca konfigurasi terkini dari environment."""
+    """Membaca konfigurasi terkini dari environment (otomatis memuat ulang `.env` jika berubah)."""
+    sinkron_dotenv_jika_berubah()
     raw_db = _env_str("KARJIMUT_DB_PATH", "") or _env_str("SLEEP_MCP_DB_PATH", "data/sleep_mcp.db")
     raw_key = _env_str("LLM_API_KEY", "")
     raw_prov = _env_str("LLM_PROVIDER", "").lower()

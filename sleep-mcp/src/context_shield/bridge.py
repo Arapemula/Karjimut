@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 _BRIDGE_PARENTS = Path(__file__).resolve().parents
-_REPO_SLEEP_MCP = (_BRIDGE_PARENTS[2] if len(_BRIDGE_PARENTS) > 2 else _BRIDGE_PARENTS[-1]) / "sleep-mcp"
+_REPO_SLEEP_MCP = _BRIDGE_PARENTS[1] if len(_BRIDGE_PARENTS) > 1 and _BRIDGE_PARENTS[1].name == "sleep-mcp" else (
+    (_BRIDGE_PARENTS[2] if len(_BRIDGE_PARENTS) > 2 else _BRIDGE_PARENTS[-1]) / "sleep-mcp"
+)
 
 _FALLBACK_SINONIM_ID_EN: dict[str, tuple[str, ...]] = {
     "koneksi": ("connection", "connect"),
@@ -211,19 +213,42 @@ def normalisasi_kode_proyek(kode: str) -> str:
 
 def cari_db_karjimut(workspace: Path, explicit_path: str | None = None) -> Path | None:
     """Menemukan file SQLite Karjimut inti tanpa membuat atau memodifikasi file apa pun."""
+    if explicit_path is not None and str(explicit_path).strip():
+        raw_exp = str(explicit_path).strip()
+        if raw_exp == ":memory:":
+            return None
+        try:
+            exp_p = Path(raw_exp).expanduser()
+            return exp_p.resolve() if exp_p.is_file() else None
+        except OSError:
+            return None
+
     kandidat: list[Path] = []
-    if explicit_path:
-        kandidat.append(Path(explicit_path).expanduser())
     for env_key in ("KARJIMUT_DB_PATH", "SLEEP_MCP_DB_PATH"):
         val = (os.environ.get(env_key) or "").strip()
-        if val and val != ":memory:":
+        if val == ":memory:":
+            return None
+        if val:
             p = Path(val).expanduser()
-            kandidat.append(p if p.is_absolute() else (workspace / p))
+            if p.is_absolute():
+                kandidat.append(p)
+            else:
+                kandidat.append(workspace / p)
+                if _REPO_SLEEP_MCP.is_dir():
+                    kandidat.append(_REPO_SLEEP_MCP / p)
+    try:
+        from ..config import get_settings
+
+        cfg_db = get_settings().db_path
+        if cfg_db and cfg_db != ":memory:":
+            kandidat.append(Path(cfg_db))
+    except Exception:
+        pass
     kandidat.extend(
         [
+            Path.home() / ".karjimut" / "data" / "sleep_mcp.db",
             workspace / "sleep-mcp" / "data" / "sleep_mcp.db",
             workspace / "data" / "sleep_mcp.db",
-            Path.home() / ".karjimut" / "data" / "sleep_mcp.db",
         ]
     )
     for path in kandidat:
@@ -370,6 +395,10 @@ def _ikuti_rantai_supersede_ro(
     kode: str,
     item_id: int,
     superseded_map: dict[int, int],
+    *,
+    has_entry_type: bool = False,
+    has_catatan: bool = False,
+    has_provenance: bool = False,
 ) -> sqlite3.Row | None:
     """Mengikuti rantai SUPERSEDED (maks. 5 lompatan) ke solusi pengganti terbaru yang aktif."""
     cur_id = item_id
@@ -382,15 +411,28 @@ def _ikuti_rantai_supersede_ro(
         cur_id = nxt
     if cur_id == item_id:
         return None
+    et_clause = "AND COALESCE(entry_type, 'SOLUTION') = 'SOLUTION'" if has_entry_type else ""
+    prov_sel = (
+        "COALESCE(provenance, CASE WHEN COALESCE(hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END) AS provenance,"
+        if has_provenance
+        else "CASE WHEN COALESCE(hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END AS provenance,"
+    )
+    cat_sel = (
+        "COALESCE(catatan_evaluasi, '') AS catatan_evaluasi"
+        if has_catatan
+        else "'' AS catatan_evaluasi"
+    )
     return conn.execute(
-        """
+        f"""
         SELECT id, tag_masalah, solusi_paten,
                COALESCE(confidence, 0.7) AS confidence,
                COALESCE(hit_count, 0) AS hit_count,
                COALESCE(miss_count, 0) AS miss_count,
-               COALESCE(is_stale, 0) AS is_stale
+               COALESCE(is_stale, 0) AS is_stale,
+               {prov_sel}
+               {cat_sel}
         FROM laci_arsip
-        WHERE id = ? AND kode_proyek = ? AND COALESCE(is_stale, 0) = 0
+        WHERE id = ? AND kode_proyek = ? AND COALESCE(is_stale, 0) = 0 {et_clause}
         """,
         (cur_id, kode),
     ).fetchone()
@@ -444,6 +486,16 @@ def cari_solusi_ro(
                     if len(tok) >= 4:
                         terms.append(f'"#{tok}"*')
                 match_expr = "{tag_masalah solusi_paten} : (" + " OR ".join(dict.fromkeys(terms)) + ")"
+                prov_sel = (
+                    "COALESCE(a.provenance, CASE WHEN COALESCE(a.hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END) AS provenance,"
+                    if "provenance" in laci_cols
+                    else "CASE WHEN COALESCE(a.hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END AS provenance,"
+                )
+                cat_sel = (
+                    "COALESCE(a.catatan_evaluasi, '') AS catatan_evaluasi,"
+                    if "catatan_evaluasi" in laci_cols
+                    else "'' AS catatan_evaluasi,"
+                )
                 try:
                     rows = conn.execute(
                         f"""
@@ -452,6 +504,8 @@ def cari_solusi_ro(
                                COALESCE(a.hit_count, 0) AS hit_count,
                                COALESCE(a.miss_count, 0) AS miss_count,
                                COALESCE(a.is_stale, 0) AS is_stale,
+                               {prov_sel}
+                               {cat_sel}
                                bm25(laci_arsip_fts) AS skor_bm25
                         FROM laci_arsip_fts f
                         JOIN laci_arsip a ON f.rowid = a.id
@@ -466,6 +520,16 @@ def cari_solusi_ro(
 
             # 2. Fallback LIKE bila FTS5 nihil/tidak tersedia
             if not rows:
+                prov_sel = (
+                    "COALESCE(a.provenance, CASE WHEN COALESCE(a.hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END) AS provenance,"
+                    if "provenance" in laci_cols
+                    else "CASE WHEN COALESCE(a.hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END AS provenance,"
+                )
+                cat_sel = (
+                    "COALESCE(a.catatan_evaluasi, '') AS catatan_evaluasi,"
+                    if "catatan_evaluasi" in laci_cols
+                    else "'' AS catatan_evaluasi,"
+                )
                 where_parts = ["(lower(a.tag_masalah) LIKE ? OR lower(a.solusi_paten) LIKE ?)" for _ in tokens]
                 params: list[Any] = [kode]
                 for tok in tokens:
@@ -479,6 +543,8 @@ def cari_solusi_ro(
                            COALESCE(a.hit_count, 0) AS hit_count,
                            COALESCE(a.miss_count, 0) AS miss_count,
                            COALESCE(a.is_stale, 0) AS is_stale,
+                           {prov_sel}
+                           {cat_sel}
                            NULL AS skor_bm25
                     FROM laci_arsip a
                     WHERE a.kode_proyek = ? {stale_clause} {type_clause}
@@ -496,7 +562,15 @@ def cari_solusi_ro(
                 active_row = r
                 replaced_from: int | None = None
                 if rid in superseded_map and not include_stale:
-                    pengganti = _ikuti_rantai_supersede_ro(conn, kode, rid, superseded_map)
+                    pengganti = _ikuti_rantai_supersede_ro(
+                        conn,
+                        kode,
+                        rid,
+                        superseded_map,
+                        has_entry_type=("entry_type" in laci_cols),
+                        has_catatan=("catatan_evaluasi" in laci_cols),
+                        has_provenance=("provenance" in laci_cols),
+                    )
                     if pengganti is None:
                         continue  # Solusi sudah digantikan namun pengganti tidak aktif -> jangan sarankan solusi usang
                     active_row = pengganti
@@ -513,6 +587,13 @@ def cari_solusi_ro(
                 conf = float(active_row["confidence"])
                 aid = int(active_row["id"])
                 score = cocok * 2.0 + conf + (0.15 if replaced_from is not None else 0.0)
+                row_keys = set(active_row.keys())
+                cat_ev = str(active_row["catatan_evaluasi"] or "") if "catatan_evaluasi" in row_keys else ""
+                prov_val = (
+                    str(active_row["provenance"] or "INFERRED").upper()
+                    if "provenance" in row_keys
+                    else ("VERIFIED" if int(active_row["hit_count"]) >= 1 else "INFERRED")
+                )
                 entry: dict[str, Any] = {
                     "id": aid,
                     "tag_masalah": str(active_row["tag_masalah"]),
@@ -520,6 +601,9 @@ def cari_solusi_ro(
                     "confidence": round(conf, 2),
                     "hit_count": int(active_row["hit_count"]),
                     "is_stale": int(active_row["is_stale"]),
+                    "provenance": prov_val,
+                    "catatan_evaluasi": cat_ev,
+                    "has_drift": ("[AST_DRIFT]" in cat_ev or "[AST_MOVED]" in cat_ev),
                     "matched_terms": cocok,
                 }
                 if replaced_from is not None:

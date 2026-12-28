@@ -149,6 +149,25 @@ class AntreanTabMixin:
         )
         self.lbl_metrik_c_sub.pack(anchor="w", padx=12, pady=(2, 12))
 
+        # Strip Status Context Shield & Dead-End Graveyard
+        shield_bar = ctk.CTkFrame(
+            self.tab_antrean,
+            fg_color=BG_SUBTLE,
+            corner_radius=12,
+            border_width=1,
+            border_color=BORDER_CARD,
+        )
+        shield_bar.pack(fill="x", pady=(0, 8))
+
+        self.lbl_shield_summary = ctk.CTkLabel(
+            shield_bar,
+            text="🛡️ Context Shield: Belum ada indeks AST sidecar (.karjimut/workspace_index.db) pada proyek ini.",
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.lbl_shield_summary.pack(side="left", padx=14, pady=8)
+
         # Bar Input Cepat Catatan Kerja
         quick_log_bar = ctk.CTkFrame(
             self.tab_antrean,
@@ -251,8 +270,13 @@ class AntreanTabMixin:
         isi = self.entry_quick_log.get().strip()
         if not isi:
             return
-        titip_catatan_kerja(self.kode_proyek_aktif, isi)
+        resp = str(titip_catatan_kerja(self.kode_proyek_aktif, isi) or "")
+        low = resp.lower()
+        if "ditolak" in low or "tidak valid" in low:
+            self.lbl_footer.configure(text=f"⚠️ {resp}", text_color=PILL_WARN_FG)
+            return
         self.entry_quick_log.delete(0, "end")
+        self.lbl_footer.configure(text=f"✅ {resp}", text_color=PILL_SUCCESS_FG)
         self.refresh_semua_data(force_editor=False)
 
     def _render_tab_antrean(
@@ -261,6 +285,7 @@ class AntreanTabMixin:
         metrik: dict[str, Any],
         status_siklus: dict[str, Any],
         self_assessment: dict[str, Any] | None = None,
+        shield_stats: dict[str, Any] | None = None,
     ) -> None:
         ef_a = metrik["efisiensi_aktif_persen"]
         warna_a = PILL_SUCCESS_FG if metrik["metrik_a_tercapai"] else PILL_WARN_FG
@@ -296,9 +321,10 @@ class AntreanTabMixin:
                         sa = hitung_self_assessment_proyek(conn, self.kode_proyek_aktif)
                 hr = float(sa.get("hit_rate_persen", sa.get("hit_rate", 0.0)))
                 avg_c = float(sa.get("avg_confidence", sa.get("avg_conf", 0.7)))
+                tren = " 📈" if sa.get("tren_positif") else ""
                 warna_c = "#059669" if hr >= 70.0 else ("#6D28D9" if hr >= 40.0 else "#D97706")
                 self.lbl_metrik_c_val.configure(
-                    text=f"{hr:.1f}% Hit Rate",
+                    text=f"{hr:.1f}% Hit Rate{tren}",
                     text_color=warna_c,
                 )
                 self.lbl_metrik_c_sub.configure(
@@ -309,6 +335,25 @@ class AntreanTabMixin:
                 )
             except Exception as exc:
                 logger.debug("Gagal memuat self-assessment metrik c: %s", exc)
+
+        if hasattr(self, "lbl_shield_summary"):
+            st_sh = shield_stats or {}
+            if st_sh:
+                self.lbl_shield_summary.configure(
+                    text=(
+                        f"🛡️ Context Shield: {st_sh.get('files_indexed', 0)} file · "
+                        f"{st_sh.get('symbols_indexed', 0)} simbol · "
+                        f"{st_sh.get('edges_indexed', 0)} edges · "
+                        f"Dead-End Aktif: {st_sh.get('dead_ends_active', 0)} · "
+                        f"Hemat Obs: {int(st_sh.get('obs_tokens_saved', 0)):,} tok ({st_sh.get('obs_savings_pct', 0)}%)"
+                    ),
+                    text_color=BRAND_DARK,
+                )
+            else:
+                self.lbl_shield_summary.configure(
+                    text="🛡️ Context Shield: Indeks AST sidecar belum dibangun (otomatis dibuat saat AI memanggil preflight / `karjimut shield index`).",
+                    text_color=TEXT_MUTED,
+                )
 
         counts = status_siklus["antrean"]
         self.lbl_antrean_header.configure(
@@ -383,9 +428,9 @@ class AntreanTabMixin:
 
         bd = metrik["breakdown"]
         label_map = {
-            AKTIVITAS_READ_KTP: "1. " + t("mandat_1_name") + " (Mandat 1)",
-            AKTIVITAS_WRITE_LOG: "2. " + t("mandat_2_name") + " (Mandat 2)",
-            AKTIVITAS_SEARCH_SOLUSI: "3. " + t("mandat_3_name") + " (Mandat 3)",
+            AKTIVITAS_READ_KTP: t("mandat_1_name") + " (Mandat 1)",
+            AKTIVITAS_WRITE_LOG: t("mandat_2_name") + " (Mandat 2)",
+            AKTIVITAS_SEARCH_SOLUSI: t("mandat_3_name") + " (Mandat 3)",
             AKTIVITAS_SLEEP: "4. " + t("quick_action_title") + " (Sleep Cycle)",
         }
         for akt_key in (

@@ -25,9 +25,15 @@ SIDECAR_DB_NAME = "workspace_index.db"
 SIDECAR_LOG_SUBDIR = "logs"
 
 _PRAGMAS: tuple[str, ...] = (
+    "PRAGMA busy_timeout=5000;",
     "PRAGMA journal_mode=WAL;",
     "PRAGMA synchronous=NORMAL;",
+    "PRAGMA foreign_keys=ON;",
+)
+
+_CONN_PRAGMAS: tuple[str, ...] = (
     "PRAGMA busy_timeout=5000;",
+    "PRAGMA synchronous=NORMAL;",
     "PRAGMA foreign_keys=ON;",
 )
 
@@ -219,26 +225,43 @@ def init_sidecar_db(db_path: Path) -> Path:
     return db_path
 
 
+def _strip_dot_slash(path_str: str) -> str:
+    norm = str(path_str or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 _sidecar_init_lock = threading.Lock()
 _sidecar_initialized: set[str] = set()
 
 
 @contextmanager
-def sidecar_conn(db_path: Path) -> Iterator[sqlite3.Connection]:
-    """Context manager koneksi sidecar WAL dengan auto-init ter-cache (cegah badai DDL per query)."""
+def sidecar_conn(db_path: Path, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+    """Context manager koneksi sidecar WAL dengan auto-init ter-cache (atau strictly read-only tanpa membuat file)."""
     if db_path.is_symlink() or db_path.parent.is_symlink():
         raise ValueError(f"Path sidecar tidak boleh symlink: {db_path}")
+    if read_only:
+        if not db_path.is_file():
+            raise FileNotFoundError(f"Sidecar DB belum tersedia: {db_path}")
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only = ON;")
+            yield conn
+        finally:
+            conn.close()
+        return
     key = os.path.normcase(str(db_path.resolve()))
     with _sidecar_init_lock:
-        perlu_init = key not in _sidecar_initialized or not db_path.is_file()
-    if perlu_init:
-        init_sidecar_db(db_path)
-        with _sidecar_init_lock:
+        if key not in _sidecar_initialized or not db_path.is_file():
+            init_sidecar_db(db_path)
             _sidecar_initialized.add(key)
     conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
-        for p in _PRAGMAS[1:]:
+        for p in _CONN_PRAGMAS:
             conn.execute(p)
         yield conn
     finally:
@@ -364,7 +387,7 @@ def add_dead_end(
     sig = sanitasi_teks(error_sig).strip()[:240]
     app = sanitasi_teks(approach).strip()[:300]
     rsn = sanitasi_teks(reason).strip()[:300]
-    norm_path = str(target_path or "").replace("\\", "/").lstrip("./").strip()
+    norm_path = _strip_dot_slash(target_path)
     branch_clean = str(git_branch or "").strip()[:120]
     sha_clean = str(commit_sha or "").strip()[:40]
     if not sig or not app or not rsn:
@@ -437,7 +460,7 @@ def list_dead_ends(
     if not include_all:
         clauses.append("status = 'ACTIVE'")
     if target_path:
-        norm = target_path.replace("\\", "/").lstrip("./").strip()
+        norm = _strip_dot_slash(target_path)
         clauses.append("(target_path = ? OR target_path = '')")
         params.append(norm)
     if git_branch:
@@ -491,7 +514,7 @@ def find_matching_dead_ends(
     if not rows:
         return []
 
-    norm_target = target_path.replace("\\", "/").lstrip("./").strip().lower()
+    norm_target = _strip_dot_slash(target_path).lower()
     err_lower = (error_text or "").lower()
     cur_br = (current_branch or "").strip().lower()
     scored: list[tuple[int, dict[str, Any]]] = []
@@ -528,7 +551,15 @@ def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
     edge_cnt = int(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
     reexp_cnt = int(conn.execute("SELECT COUNT(*) FROM reexports").fetchone()[0])
     co_cnt = int(conn.execute("SELECT COUNT(*) FROM co_changes").fetchone()[0])
-    de_active = int(conn.execute("SELECT COUNT(*) FROM dead_ends WHERE status = 'ACTIVE'").fetchone()[0])
+    de_active = int(
+        conn.execute(
+            """
+            SELECT COUNT(*) FROM dead_ends
+            WHERE status = 'ACTIVE'
+              AND (expires_at IS NULL OR TRIM(expires_at) = '' OR expires_at > CURRENT_TIMESTAMP)
+            """
+        ).fetchone()[0]
+    )
     de_resolved = int(conn.execute("SELECT COUNT(*) FROM dead_ends WHERE status = 'RESOLVED'").fetchone()[0])
     obs_row = conn.execute(
         """

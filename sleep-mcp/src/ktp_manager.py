@@ -61,14 +61,11 @@ from .tokenizer_utils import (
     potong_ke_token,
 )
 
-_RE_LABEL_STACK = re.compile(r"\bStack\s*:\s*(.*?)(?=\s*\b(?:Struktur|Aturan)\s*:|$)", re.S)
-_RE_LABEL_STRUKTUR = re.compile(r"\bStruktur\s*:\s*(.*?)(?=\s*\b(?:Stack|Aturan)\s*:|$)", re.S)
-_RE_LABEL_ATURAN = re.compile(r"\bAturan(?:\s+wajib)?\s*:\s*(.*)$", re.S | re.I)
 _RE_KTP_SECTION = re.compile(
-    r"(?:^|[.!?;]\s+|\n\s*)(?P<lbl>Stack|Struktur|Aturan(?:\s+wajib)?)\s*:"
+    r"(?:^|[.!?;,]\s+|\n\s*)(?P<lbl>Stack|Struktur|Aturan(?:\s+wajib)?)\s*:"
     r"|\s+\b(?P<lbl_mid>Stack|Struktur)\s*:"
-    r"|\s+\b(?P<lbl_aturan_num>Aturan(?:\s+wajib)?)\s*:(?=\s*\(\d+\))",
-    re.S,
+    r"|\s+\b(?P<lbl_aturan_mid>Aturan(?:\s+wajib)?)\s*:(?=\s*\(\d+\))",
+    re.S | re.I,
 )
 
 
@@ -119,11 +116,24 @@ def urai_ktp(ktp: str, kode_proyek: str = "") -> dict[str, Any]:
     teks = normalisasi_spasi(ktp)
     if not teks:
         return hasil
-    matches = list(_RE_KTP_SECTION.finditer(teks))
+    raw_matches = list(_RE_KTP_SECTION.finditer(teks))
+    # Setelah seksi `Aturan:` dimulai, abaikan kemunculan `Stack:`/`Struktur:` di tengah kalimat aturan
+    # (mis. "... membersihkan noise Struktur: pada KTP"), kecuali bila diawali batas kalimat eksplisit.
+    matches: list[re.Match[str]] = []
+    di_dalam_aturan = False
+    for m in raw_matches:
+        lbl_val = m.group("lbl") or m.group("lbl_mid") or m.group("lbl_aturan_mid") or ""
+        nama = "aturan" if lbl_val.lower().startswith("aturan") else lbl_val.lower()
+        if di_dalam_aturan and nama in ("stack", "struktur") and m.group("lbl_mid"):
+            continue
+        if nama == "aturan":
+            di_dalam_aturan = True
+        matches.append(m)
+
     if matches:
         pertama = matches[0]
         start_pertama = next(
-            pertama.start(g) for g in ("lbl", "lbl_mid", "lbl_aturan_num") if pertama.group(g)
+            pertama.start(g) for g in ("lbl", "lbl_mid", "lbl_aturan_mid") if pertama.group(g)
         )
         identitas = teks[:start_pertama].strip()
         identitas = (
@@ -136,16 +146,12 @@ def urai_ktp(ktp: str, kode_proyek: str = "") -> dict[str, Any]:
 
         spans: list[tuple[int, int, str]] = []
         for idx, m in enumerate(matches):
-            lbl_val = ""
-            for grp in ("lbl", "lbl_mid", "lbl_aturan_num"):
-                if m.group(grp):
-                    lbl_val = m.group(grp)
-                    break
+            lbl_val = m.group("lbl") or m.group("lbl_mid") or m.group("lbl_aturan_mid") or ""
             next_start = len(teks)
             if idx + 1 < len(matches):
                 nxt = matches[idx + 1]
                 next_start = next(
-                    nxt.start(g) for g in ("lbl", "lbl_mid", "lbl_aturan_num") if nxt.group(g)
+                    nxt.start(g) for g in ("lbl", "lbl_mid", "lbl_aturan_mid") if nxt.group(g)
                 )
             nama_seksi = "aturan" if lbl_val.lower().startswith("aturan") else lbl_val.lower()
             spans.append((m.end(), next_start, nama_seksi))

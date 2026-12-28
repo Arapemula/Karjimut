@@ -173,13 +173,20 @@ def _resolve_proyek_ro(
     return kode, ws_resolved
 
 
+def _strip_dot_slash(path_str: str) -> str:
+    norm = str(path_str or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _resolve_file_match(
     fref: str,
     known_files_lower: dict[str, str],
     by_basename: dict[str, list[str]],
 ) -> str:
     """Mencocokkan referensi file dari teks memori ke path kanonik bila tersedia."""
-    norm = str(fref or "").replace("\\", "/").lstrip("./")
+    norm = _strip_dot_slash(fref)
     low = norm.lower()
     if low in known_files_lower:
         return known_files_lower[low]
@@ -228,12 +235,12 @@ def kumpulkan_data_peta_memori(
             node_ids.add(nid)
             nodes.append(node)
 
-    def add_edge(src: str, dst: str, kind: str, label: str = "", weight: float = 1.0) -> None:
+    def add_edge(src: str, dst: str, kind: str, label: str = "", weight: float = 1.0) -> bool:
         if src == dst or src not in node_ids or dst not in node_ids:
-            return
+            return False
         key = (src, dst, kind)
         if key in edge_keys:
-            return
+            return False
         edge_keys.add(key)
         edges.append(
             {
@@ -244,6 +251,7 @@ def kumpulkan_data_peta_memori(
                 "weight": round(float(weight), 3),
             }
         )
+        return True
 
     try:
         kode, ws_resolved = _resolve_proyek_ro(
@@ -403,7 +411,7 @@ def kumpulkan_data_peta_memori(
                     for fr in sconn.execute(
                         "SELECT rel_path, pagerank, in_degree, out_degree FROM file_ranks ORDER BY pagerank DESC, in_degree DESC"
                     ).fetchall():
-                        rel = str(fr["rel_path"]).replace("\\", "/").lstrip("./")
+                        rel = _strip_dot_slash(str(fr["rel_path"]))
                         sidecar_files[rel] = {
                             "rel_path": rel,
                             "pagerank": round(float(fr["pagerank"] or 0.0), 4),
@@ -412,23 +420,23 @@ def kumpulkan_data_peta_memori(
                         }
                 elif _table_exists(sconn, "files"):
                     for fr in sconn.execute("SELECT rel_path FROM files LIMIT 200").fetchall():
-                        rel = str(fr["rel_path"]).replace("\\", "/").lstrip("./")
+                        rel = _strip_dot_slash(str(fr["rel_path"]))
                         sidecar_files[rel] = {"rel_path": rel, "pagerank": 0.0, "in_degree": 0, "out_degree": 0}
 
                 if _table_exists(sconn, "edges"):
                     for er in sconn.execute(
-                        "SELECT source_path, target_path, edge_type FROM edges LIMIT 300"
+                        "SELECT DISTINCT source_path, target_path, edge_type FROM edges LIMIT 600"
                     ).fetchall():
-                        s_p = str(er["source_path"]).replace("\\", "/").lstrip("./")
-                        t_p = str(er["target_path"]).replace("\\", "/").lstrip("./")
+                        s_p = _strip_dot_slash(str(er["source_path"]))
+                        t_p = _strip_dot_slash(str(er["target_path"]))
                         sidecar_edges.append((s_p, t_p, str(er["edge_type"] or "IMPORTS").upper(), 1.0))
 
                 if _table_exists(sconn, "co_changes"):
                     for cr in sconn.execute(
                         "SELECT file_a, file_b, weight FROM co_changes WHERE weight >= 0.4 ORDER BY weight DESC LIMIT 100"
                     ).fetchall():
-                        fa = str(cr["file_a"]).replace("\\", "/").lstrip("./")
-                        fb = str(cr["file_b"]).replace("\\", "/").lstrip("./")
+                        fa = _strip_dot_slash(str(cr["file_a"]))
+                        fb = _strip_dot_slash(str(cr["file_b"]))
                         sidecar_edges.append((fa, fb, "CO_CHANGE", float(cr["weight"] or 0.5)))
 
                 if _table_exists(sconn, "dead_ends"):
@@ -538,18 +546,18 @@ def kumpulkan_data_peta_memori(
         sal = normalisasi_salience(r.get("salience"))
         stab = hitung_stabilitas_ebbinghaus(hits, sal)
 
-        if entry_type == ENTRY_TYPE_DECISION:
-            count_decisions += 1
-        elif prov == "VERIFIED":
-            count_verified += 1
-        else:
-            count_inferred += 1
         if has_drift:
             count_drift += 1
         if stale:
             count_stale += 1
         if has_drift or stale:
             count_drift_or_stale += 1
+        elif entry_type == ENTRY_TYPE_DECISION:
+            count_decisions += 1
+        elif prov == "VERIFIED":
+            count_verified += 1
+        else:
+            count_inferred += 1
 
         if has_drift:
             status = "drift"
@@ -651,7 +659,7 @@ def kumpulkan_data_peta_memori(
                 "size": 15,
             }
         )
-        tp = str(de.get("target_path") or "").replace("\\", "/").lstrip("./")
+        tp = _strip_dot_slash(str(de.get("target_path") or ""))
         if tp:
             canon = _resolve_file_match(tp, known_files_lower, by_basename)
             referenced_files.add(canon)
@@ -675,15 +683,26 @@ def kumpulkan_data_peta_memori(
             current_file_count += 1
             extra_hubs += 1
 
+    # Alokasikan budget terpisah untuk IMPORT/CALL vs CO_CHANGE agar CO_CHANGE tidak pernah mati kelaparan
     code_edges_added = 0
+    co_edges_added = 0
+    max_co_edges = max(16, _MAX_CODE_EDGES // 3)
+    max_dep_edges = max(20, _MAX_CODE_EDGES - max_co_edges)
     for s_p, t_p, etype, w in sidecar_edges:
-        if code_edges_added >= _MAX_CODE_EDGES:
-            break
         sf = f"file:{s_p}"
         tf = f"file:{t_p}"
-        if sf in node_ids and tf in node_ids:
-            add_edge(sf, tf, etype, etype.lower().replace("_", " "), w)
-            code_edges_added += 1
+        if sf not in node_ids or tf not in node_ids:
+            continue
+        if etype == "CO_CHANGE":
+            if co_edges_added >= max_co_edges:
+                continue
+            if add_edge(sf, tf, etype, "co-change", w):
+                co_edges_added += 1
+        else:
+            if code_edges_added >= max_dep_edges:
+                continue
+            if add_edge(sf, tf, etype, etype.lower().replace("_", " "), w):
+                code_edges_added += 1
 
     # Hubungkan file hub teratas (tanpa edge ke core) ke core agar graf tidak terpecah jauh
     connected_to_non_file: set[str] = set()
@@ -1875,6 +1894,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
 
       <div class="legend-bar" id="legendBar">
         <button class="leg-item" data-group="verified"><span class="leg-dot" style="background:#34d399"></span>Verified</button>
+        <button class="leg-item" data-group="decision"><span class="leg-dot" style="background:#818cf8"></span>Decisions</button>
         <button class="leg-item" data-group="inferred"><span class="leg-dot" style="background:#22d3ee"></span>Inferred</button>
         <button class="leg-item" data-group="file"><span class="leg-dot" style="background:#3b82f6"></span>Modules</button>
         <button class="leg-item" data-group="rule"><span class="leg-dot" style="background:#c084fc"></span>Rules</button>
@@ -1896,6 +1916,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
           <div class="ledger-filter-chips" id="ledgerFilters">
             <button class="chip-btn active" data-lt="all">All</button>
             <button class="chip-btn" data-lt="verified">Verified</button>
+            <button class="chip-btn" data-lt="decision">Decisions</button>
             <button class="chip-btn" data-lt="inferred">Inferred</button>
             <button class="chip-btn" data-lt="alert">Alerts</button>
             <button class="chip-btn" data-lt="file">Modules</button>
@@ -2049,6 +2070,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     if (n.type === "file") return "file";
     if (n.type === "dead_end") return "alert";
     if (n.status === "drift" || n.status === "stale") return "alert";
+    if (n.entry_type === "DECISION" || n.status === "decision" || n.provenance === "DECISION") return "decision";
     if (n.provenance === "VERIFIED" || n.status === "verified") return "verified";
     return "inferred";
   }
@@ -2112,13 +2134,14 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     adj.get(e.target).push({ peer: e.source, edge: e, dir: "in" });
   });
 
-  // 5 Symmetrical radial category hubs mirroring the reference layout
+  // 6 Symmetrical radial category hubs including Architectural Decisions
   const SPOKE_DEFS = [
-    { key: "verified", title: "VERIFIED", angleDeg: -90,  color: COL.verified, emptyText: "None yet",   glyph: "shield" },
-    { key: "rule",     title: "RULES",    angleDeg: -162, color: COL.rule,     emptyText: "None yet",   glyph: "rules"  },
-    { key: "file",     title: "MODULES",  angleDeg: -14,  color: COL.file,     emptyText: "No index",   glyph: "cube"   },
-    { key: "inferred", title: "INFERRED", angleDeg: 62,   color: COL.inferred, emptyText: "None yet",   glyph: "spark"  },
-    { key: "alert",    title: "ALERTS",   angleDeg: 142,  color: COL.dead_end, emptyText: "All clean",  glyph: "alert"  }
+    { key: "verified", title: "VERIFIED",  angleDeg: -90,  color: COL.verified, emptyText: "None yet",  glyph: "shield" },
+    { key: "file",     title: "MODULES",   angleDeg: -30,  color: COL.file,     emptyText: "No index",  glyph: "cube"   },
+    { key: "decision", title: "DECISIONS", angleDeg: 30,   color: COL.decision, emptyText: "None yet",  glyph: "rules"  },
+    { key: "inferred", title: "INFERRED",  angleDeg: 90,   color: COL.inferred, emptyText: "None yet",  glyph: "spark"  },
+    { key: "alert",    title: "ALERTS",    angleDeg: 150,  color: COL.dead_end, emptyText: "All clean", glyph: "alert"  },
+    { key: "rule",     title: "RULES",     angleDeg: -150, color: COL.rule,     emptyText: "None yet",  glyph: "rules"  }
   ];
 
   const SPOKE_RADIUS = 162;
@@ -2151,7 +2174,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
   let ledgerOpen = false;
   let ledgerFilter = "all";
   let ledgerSort = { key: "type", asc: true };
-  let activeGroups = new Set(["core", "verified", "inferred", "file", "rule", "alert"]);
+  let activeGroups = new Set(["core", "verified", "decision", "inferred", "file", "rule", "alert"]);
 
   // Camera
   let cam = { x: 0, y: 0, scale: 1 };
@@ -2218,6 +2241,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     clearEl(topSegBar);
     const items = [
       { v: Number(stats.verified || 0), c: COL.verified },
+      { v: Number(stats.decisions || 0), c: COL.decision },
       { v: Number(stats.inferred || 0), c: COL.inferred },
       { v: Number(stats.files || 0), c: COL.file },
       { v: Number(stats.rules || 0), c: COL.rule },
@@ -2849,13 +2873,14 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
         }
       });
 
-      // 3. Real graph cross-edges (subtle ambient, bright on hover/select)
+      // 3. Real graph cross-edges (only show edges touching activeFocus or within active hopSet)
       edges.forEach(e => {
         if (e.s.type === "core" || e.t.type === "core") return;
         if (!isVisible(e.s) || !isVisible(e.t)) return;
         const touching = activeFocus && (e.source === activeFocus || e.target === activeFocus);
-        if (!touching && hopSet && !(hopSet.has(e.source) && hopSet.has(e.target))) return;
-        if (!touching && !activeFocus) return; // keep radial canvas ultra clean at rest!
+        if (!touching) {
+          if (!activeFocus || !hopSet || !(hopSet.has(e.source) && hopSet.has(e.target))) return;
+        }
         const cStroke = e.kind === "DEAD_END_ON" ? COL.dead_end : (e.kind === "SUPERSEDED" ? COL.amber : COL.sky);
         drawCurvedTendril(ctx, e.s.x, e.s.y, e.t.x, e.t.y, cStroke, touching ? 1.9 : 1.1, touching ? 0.85 : 0.35);
       });
@@ -3352,9 +3377,9 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
       "Solutions Vault",
       fmtNum(stats.solutions || 0),
       COL.inferred,
-      "Arsip",
+      Number(stats.decisions || 0) > 0 ? (fmtNum(stats.decisions) + " decisions") : "Arsip",
       "",
-      () => selectSpoke("inferred")
+      () => toggleLedger(true)
     ));
     g1.appendChild(makeMetricCard(
       "Dead-Ends",
@@ -3383,6 +3408,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     healthSec.appendChild(el("div", { class: "section-title" }, "Health Breakdown"));
     healthSec.appendChild(makeSegBar([
       { v: Number(stats.verified || 0), c: COL.verified },
+      { v: Number(stats.decisions || 0), c: COL.decision },
       { v: Number(stats.inferred || 0), c: COL.inferred },
       { v: driftTotal, c: COL.amber },
       { v: deadTotal, c: COL.dead_end }
@@ -3390,16 +3416,8 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
     const hg = el("div", { class: "kpi-grid-2" });
     hg.appendChild(makeMetricCard("Dead-Ends", fmtNum(deadTotal) + " active", COL.dead_end, null, null, () => selectSpoke("alert")));
     hg.appendChild(makeMetricCard("Drift / Stale", fmtNum(driftTotal) + " flagged", COL.amber, null, null, () => selectSpoke("alert")));
-    const infCard = makeMetricCard(
-      "Inferred Notes",
-      fmtNum(stats.inferred || 0) + " awaiting verification",
-      COL.inferred,
-      null,
-      null,
-      () => selectSpoke("inferred")
-    );
-    infCard.classList.add("full");
-    hg.appendChild(infCard);
+    hg.appendChild(makeMetricCard("Decisions", fmtNum(stats.decisions || 0) + " permanent", COL.decision, null, null, () => selectSpoke("decision")));
+    hg.appendChild(makeMetricCard("Inferred Notes", fmtNum(stats.inferred || 0) + " unverified", COL.inferred, null, null, () => selectSpoke("inferred")));
     healthSec.appendChild(hg);
     panelScroll.appendChild(healthSec);
 
@@ -3505,7 +3523,8 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
 
     const bRow = el("div", { class: "badge-row" });
     const stText = nodeStatusText(n);
-    const bCls = n.type === "dead_end" ? "dead_end" : (n.has_drift || n.drift_notice ? "drift" : (n.is_stale ? "stale" : (n.type === "solution" ? (n.provenance === "VERIFIED" ? "verified" : "inferred") : n.type)));
+    const isDecNode = n.type === "solution" && (n.entry_type === "DECISION" || n.status === "decision" || n.provenance === "DECISION");
+    const bCls = n.type === "dead_end" ? "dead_end" : (n.has_drift || n.drift_notice ? "drift" : (n.is_stale ? "stale" : (n.type === "solution" ? (isDecNode ? "decision" : (n.provenance === "VERIFIED" ? "verified" : "inferred")) : n.type)));
     bRow.appendChild(el("span", { class: "badge " + bCls }, stText));
     bRow.appendChild(el("span", { class: "badge", style: "background:rgba(255,255,255,0.05);color:#b4bab4;border-color:rgba(255,255,255,0.1)" }, (n.degree || 0) + " links"));
     panelScroll.appendChild(bRow);
@@ -3531,21 +3550,23 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
 
     // Type-specific meters & details
     if (n.type === "solution") {
-      const mCard = el("div", { class: "meter-card" });
-      const conf = Number(n.confidence || 0);
-      const sal = Number(n.salience || 1);
-      const stab = Number(n.stability || 0);
-      addMeter(mCard, "Confidence", (conf * 100).toFixed(0) + "%", conf * 100, n.provenance === "VERIFIED" ? COL.verified : COL.inferred);
-      addMeter(mCard, "Salience", sal.toFixed(2) + "x", clamp((sal / 2.0) * 100, 10, 100), COL.amber);
-      addMeter(mCard, "Ebbinghaus Stability", stab.toFixed(1) + "x", clamp((stab / 4.0) * 100, 10, 100), COL.sky);
-      const hm = el("div", { class: "meter-head" });
-      hm.appendChild(el("span", null, "Usage Feedback"));
-      hm.appendChild(el("strong", null, (n.hit_count || 0) + " hits \u00b7 " + (n.miss_count || 0) + " misses"));
-      mCard.appendChild(hm);
-      panelScroll.appendChild(mCard);
+      if (!isDecNode) {
+        const mCard = el("div", { class: "meter-card" });
+        const conf = Number(n.confidence || 0);
+        const sal = Number(n.salience || 1);
+        const stab = Number(n.stability || 0);
+        addMeter(mCard, "Confidence", (conf * 100).toFixed(0) + "%", conf * 100, n.provenance === "VERIFIED" ? COL.verified : COL.inferred);
+        addMeter(mCard, "Salience", sal.toFixed(2) + "x", clamp((sal / 2.0) * 100, 10, 100), COL.amber);
+        addMeter(mCard, "Ebbinghaus Stability", stab.toFixed(1) + "x", clamp((stab / 4.0) * 100, 10, 100), COL.sky);
+        const hm = el("div", { class: "meter-head" });
+        hm.appendChild(el("span", null, "Usage Feedback"));
+        hm.appendChild(el("strong", null, (n.hit_count || 0) + " hits \u00b7 " + (n.miss_count || 0) + " misses"));
+        mCard.appendChild(hm);
+        panelScroll.appendChild(mCard);
+      }
 
       const cBox = el("div", { class: "content-box" });
-      cBox.appendChild(el("div", { class: "cb-head" }, n.provenance === "VERIFIED" ? "Verified Solution" : "Inferred Solution (Unverified)"));
+      cBox.appendChild(el("div", { class: "cb-head" }, isDecNode ? "Architectural Decision (Exempt from Decay)" : (n.provenance === "VERIFIED" ? "Verified Solution" : "Inferred Solution (Unverified)")));
       cBox.appendChild(el("div", { class: "cb-text" }, n.text || ""));
       if (n.eval_note) {
         cBox.appendChild(el("div", { class: "cb-head", style: "margin-top:6px;" }, "Evaluation Note"));
@@ -3586,6 +3607,10 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
       if (n.reason) {
         cBox.appendChild(el("div", { class: "cb-head", style: "margin-top:6px;" }, "Why Blocked"));
         cBox.appendChild(el("div", { class: "cb-text" }, n.reason));
+      }
+      if (n.git_branch || n.target_path) {
+        cBox.appendChild(el("div", { class: "cb-head", style: "margin-top:6px;" }, "Context"));
+        cBox.appendChild(el("div", { class: "cb-mono" }, (n.git_branch ? "branch=" + n.git_branch + " " : "") + (n.target_path ? "file=" + n.target_path : "")));
       }
       panelScroll.appendChild(cBox);
     } else if (n.type === "rule") {
@@ -3630,7 +3655,8 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
         left.appendChild(el("span", { class: "conn-dot", style: "background:" + peer.color }));
         left.appendChild(el("span", { class: "conn-name" }, peer.label || peer.title));
         btn.appendChild(left);
-        btn.appendChild(el("span", { class: "conn-kind" }, nb.edge.label || nb.edge.kind));
+        const relLbl = nb.edge.kind === "SUPERSEDED" ? (nb.dir === "out" ? "replaces" : "replaced by") : (nb.edge.label || nb.edge.kind);
+        btn.appendChild(el("span", { class: "conn-kind" }, relLbl));
         list.appendChild(btn);
       });
       sec.appendChild(list);
@@ -3676,6 +3702,7 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
       const tr = el("tr", { class: n.id === selectedId ? "selected" : "" });
       tr.addEventListener("click", () => {
         selectedId = n.id;
+        if (window.innerWidth <= 1024) workspace.classList.add("mobile-panel-open");
         renderInspector();
         renderLedger();
       });
@@ -3686,9 +3713,11 @@ def render_html_peta_memori(graph_data: dict[str, Any]) -> str:
       tr.appendChild(tdType);
       tr.appendChild(el("td", { style: "color:#f2f4f2;font-weight:500;" }, n.label || n.title));
       const tdSt = el("td");
-      tdSt.appendChild(el("span", { class: "badge " + (n.type === "dead_end" ? "dead_end" : (n.has_drift ? "drift" : (n.type === "solution" ? (n.provenance === "VERIFIED" ? "verified" : "inferred") : n.type))) }, nodeStatusText(n)));
+      const isDecRow = n.type === "solution" && (n.entry_type === "DECISION" || n.status === "decision" || n.provenance === "DECISION");
+      const rowBadgeCls = n.type === "dead_end" ? "dead_end" : (n.has_drift ? "drift" : (n.is_stale ? "stale" : (n.type === "solution" ? (isDecRow ? "decision" : (n.provenance === "VERIFIED" ? "verified" : "inferred")) : n.type)));
+      tdSt.appendChild(el("span", { class: "badge " + rowBadgeCls }, nodeStatusText(n)));
       tr.appendChild(tdSt);
-      const scText = n.type === "solution" ? (Math.round((n.confidence || 0) * 100) + "%") : (n.type === "file" ? Number(n.pagerank || 0).toFixed(4) : "\u2014");
+      const scText = n.type === "solution" ? (isDecRow ? "DECISION" : (Math.round((n.confidence || 0) * 100) + "%")) : (n.type === "file" ? Number(n.pagerank || 0).toFixed(4) : "\u2014");
       tr.appendChild(el("td", { style: "font-variant-numeric:tabular-nums;" }, scText));
       tr.appendChild(el("td", { style: "font-variant-numeric:tabular-nums;" }, String(n.degree || 0)));
       const sum = shortLabel(n.text || n.summary || n.error_sig || n.rel_path || "", 72);

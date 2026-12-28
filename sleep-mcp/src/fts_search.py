@@ -92,7 +92,7 @@ GENERIC_NOISE_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-# Kamus sinonim teknis dua arah (ID <-> EN) untuk pencarian lintas bahasa.
+# Kamus sinonim teknis dua arah (ID <-> EN & parafrase domain) untuk pencarian lintas bahasa.
 KAMUS_SINONIM_ID_EN: dict[str, tuple[str, ...]] = {
     "koneksi": ("connection", "connect"),
     "connection": ("koneksi",),
@@ -102,9 +102,12 @@ KAMUS_SINONIM_ID_EN: dict[str, tuple[str, ...]] = {
     "lock": ("terkunci", "locked"),
     "lambat": ("slow", "latency", "timeout"),
     "slow": ("lambat", "latency"),
+    "hang": ("timeout", "locked", "macet", "hangs"),
+    "hangs": ("timeout", "locked", "macet"),
+    "macet": ("timeout", "locked", "hang"),
     "habis-waktu": ("timeout",),
     "waktu-habis": ("timeout",),
-    "timeout": ("habis-waktu", "waktu-habis"),
+    "timeout": ("habis-waktu", "waktu-habis", "hang"),
     "kedaluwarsa": ("expired", "kadaluarsa"),
     "kadaluarsa": ("expired", "kedaluwarsa"),
     "expired": ("kedaluwarsa", "kadaluarsa"),
@@ -114,8 +117,12 @@ KAMUS_SINONIM_ID_EN: dict[str, tuple[str, ...]] = {
     "autentikasi": ("auth", "authentication", "login"),
     "auth": ("autentikasi", "authentication"),
     "authentication": ("autentikasi", "auth"),
-    "migrasi": ("migration",),
-    "migration": ("migrasi",),
+    "cross-origin": ("cors", "origin", "preflight"),
+    "origin": ("cors", "cross-origin"),
+    "preflight": ("cors", "cross-origin"),
+    "cors": ("cross-origin", "origin", "preflight"),
+    "migrasi": ("migration", "alembic"),
+    "migration": ("migrasi", "alembic"),
     "memori": ("memory", "oom"),
     "memory": ("memori", "oom"),
     "antrean": ("queue", "buffer"),
@@ -123,24 +130,6 @@ KAMUS_SINONIM_ID_EN: dict[str, tuple[str, ...]] = {
     "sertifikat": ("ssl", "tls", "certificate"),
     "certificate": ("sertifikat", "ssl", "tls"),
 }
-
-QUERY_SQL_BM25 = """
-    SELECT a.id, a.kode_proyek, a.tag_masalah, a.solusi_paten, a.waktu_dibuat,
-           COALESCE(a.confidence, 0.7) AS confidence,
-           COALESCE(a.hit_count, 0) AS hit_count,
-           COALESCE(a.miss_count, 0) AS miss_count,
-           COALESCE(a.is_stale, 0) AS is_stale,
-           COALESCE(a.catatan_evaluasi, '') AS catatan_evaluasi,
-           COALESCE(a.provenance, CASE WHEN COALESCE(a.hit_count, 0) >= 1 THEN 'VERIFIED' ELSE 'INFERRED' END) AS provenance,
-           COALESCE(a.salience, 1.0) AS salience,
-           bm25(laci_arsip_fts) AS skor_bm25
-    FROM laci_arsip_fts f
-    JOIN laci_arsip a ON f.rowid = a.id
-    WHERE laci_arsip_fts MATCH ? AND a.kode_proyek = ?
-    ORDER BY bm25(laci_arsip_fts)
-    LIMIT ?
-"""
-
 
 _SQL_LEGACY_PROV_A = (
     "CASE WHEN COALESCE(a.hit_count, 0) >= 1 AND COALESCE(a.is_stale, 0) = 0 "
@@ -152,28 +141,6 @@ _SQL_LEGACY_PROV = (
     "AND COALESCE(confidence, 0.7) >= 0.50 AND COALESCE(hit_count, 0) >= COALESCE(miss_count, 0) "
     "THEN 'VERIFIED' ELSE 'INFERRED' END"
 )
-
-QUERY_SQL_BM25_LEGACY = f"""
-    SELECT a.id, a.kode_proyek, a.tag_masalah, a.solusi_paten, a.waktu_dibuat,
-           COALESCE(a.confidence, 0.7) AS confidence,
-           COALESCE(a.hit_count, 0) AS hit_count,
-           COALESCE(a.miss_count, 0) AS miss_count,
-           COALESCE(a.is_stale, 0) AS is_stale,
-           COALESCE(a.catatan_evaluasi, '') AS catatan_evaluasi,
-           {_SQL_LEGACY_PROV_A} AS provenance,
-           1.0 AS salience,
-           bm25(laci_arsip_fts) AS skor_bm25
-    FROM laci_arsip_fts f
-    JOIN laci_arsip a ON f.rowid = a.id
-    WHERE laci_arsip_fts MATCH ? AND a.kode_proyek = ?
-    ORDER BY bm25(laci_arsip_fts)
-    LIMIT ?
-"""
-
-
-def _laci_punya_kolom_kognitif(conn: sqlite3.Connection) -> bool:
-    """Memeriksa apakah `laci_arsip` sudah memiliki kolom `provenance` & `salience` (aman untuk DB lama RO)."""
-    return laci_capabilities(conn)["has_cognitive"]
 
 
 def _sql_bm25_dinamis(conn: sqlite3.Connection) -> str:
@@ -571,6 +538,8 @@ def cari_vektor_solusi_conn(
 
         from .embedding import generate_embedding, get_active_embedding_backend, vector_ke_bytes
 
+        # Panggil generate_embedding lebih dulu agar bila FastEmbed gagal sementara,
+        # get_active_embedding_backend() langsung mencerminkan fallback 'hash:v1'.
         vec = generate_embedding(kata_kunci)
         aktif_backend = get_active_embedding_backend()
         raw_bytes = vector_ke_bytes(vec)
@@ -624,6 +593,7 @@ def cari_vektor_solusi_conn(
                 continue
             d = _baris_ke_dict(r, "VECTOR_COSINE")
             d["skor_jarak_vektor"] = round(dist, 4)
+            d["_vec_backend"] = aktif_backend
             hasil.append(d)
         return hasil
     except Exception as exc:
@@ -719,16 +689,24 @@ def cari_hot_buffer_antrean(
             return []
 
         from .consolidator import _RE_GAGAL, _RE_SOLUSI_KATA, _RE_SOLUSI_MARKER, layak_masuk_laci_arsip
+        from .tokenizer_utils import pecah_kalimat
 
         hasil: list[dict[str, Any]] = []
         for r in rows:
             isi = str(r["isi_log"] or "").strip()
-            if not isi or re.match(r"^\s*error\s*:", isi, re.I) or _RE_GAGAL.search(isi):
+            if not isi or re.match(r"^\s*error\s*:", isi, re.I):
                 continue
             tags_ditemukan = normalisasi_tag(re.findall(r"#[0-9A-Za-z_\-]+", isi))
             punya_penanda_solusi = bool(_RE_SOLUSI_MARKER.search(isi)) or bool(_RE_SOLUSI_KATA.search(isi))
-            if not punya_penanda_solusi and not (tags_ditemukan and layak_masuk_laci_arsip(isi, tags_ditemukan)):
-                continue
+            # Tolak log kegagalan murni (tanpa penanda solusi), namun izinkan format "Masalah gagal. Solusi: ..."
+            if not punya_penanda_solusi:
+                kalimat_isi = pecah_kalimat(isi)
+                if kalimat_isi and all(_RE_GAGAL.search(k) for k in kalimat_isi):
+                    continue
+                if _RE_GAGAL.search(isi) and not (tags_ditemukan and layak_masuk_laci_arsip(isi, tags_ditemukan)):
+                    continue
+                if not (tags_ditemukan and layak_masuk_laci_arsip(isi, tags_ditemukan)):
+                    continue
             tag_str = ", ".join(tags_ditemukan) if tags_ditemukan else "#hot-buffer"
             cuplikan_hb = isi if len(isi) <= 360 else (isi[:359].rstrip() + "…")
             kandidat = {
@@ -808,8 +786,11 @@ def cari_lintas_proyek(
                 limit=limit,
                 cari_eksternal=False,
                 include_hot_buffer=False,
+                entry_type="SOLUTION",
             )
             for h in hasil:
+                if str(h.get("entry_type") or "SOLUTION").upper() != "SOLUTION":
+                    continue
                 if not _hasil_memenuhi_relevansi(h, unit_spesifik):
                     continue
                 if h.get("metode") == "VECTOR_COSINE" and float(h.get("skor_jarak_vektor") or 1.0) > 0.28:
@@ -833,6 +814,28 @@ def cari_lintas_proyek(
         return []
 
 
+_PURE_SEMANTIC_MAX_DIST = 0.26  # Cosine >= 0.74 khusus neural embedding (di bawah klaster noise non-Inggris)
+_RE_TECH_QUERY_SIGNAL = re.compile(
+    r"(?:[#_./:-]|\b(?:api|http|https|cors|sql|db|jwt|auth|token|ssl|tls|tcp|udp|json|xml|yaml|"
+    r"async|await|docker|redis|postgres|sqlite|mysql|fastapi|flask|django|react|vue|next|node|vite|"
+    r"python|pytest|ruff|pip|npm|git|branch|merge|commit|cache|timeout|lock|deadlock|memory|oom|"
+    r"port|socket|proxy|webhook|middleware|migration|alembic|schema|index|query|request|response|"
+    r"browser|origin|header|cookie|session|endpoint|server|client|worker|thread|process|exception)\b)",
+    re.I,
+)
+
+
+def _vektor_memenuhi_relevansi(v: dict[str, Any], unit_spesifik: list[str], kata_kunci: str) -> bool:
+    """Loloskan kandidat vektor yang relevan secara leksikal/sinonim ATAU sangat kuat secara semantik neural."""
+    if _hasil_memenuhi_relevansi(v, unit_spesifik):
+        return True
+    backend = str(v.get("_vec_backend") or "")
+    dist = float(v.get("skor_jarak_vektor") if v.get("skor_jarak_vektor") is not None else 1.0)
+    if backend.startswith("fastembed:") and dist <= _PURE_SEMANTIC_MAX_DIST and _RE_TECH_QUERY_SIGNAL.search(kata_kunci or ""):
+        return True
+    return False
+
+
 def cari_solusi_fts_conn(
     conn: sqlite3.Connection,
     kode_proyek: str,
@@ -840,11 +843,17 @@ def cari_solusi_fts_conn(
     limit: int = 3,
     cari_eksternal: bool | None = None,
     include_hot_buffer: bool = True,
+    entry_type: str | None = None,
 ) -> list[dict[str, Any]]:
     """Versi :func:`cari_solusi_fts` hybrid (BM25 + Vector + RRF + Hot-Buffer + Opt-In Cross-Project Fallback)."""
-    kode = normalisasi_kode_proyek(kode_proyek)
+    from .db import _ikuti_alias
+
+    kode = _ikuti_alias(conn, normalisasi_kode_proyek(kode_proyek))
     limit = max(1, min(int(limit), 10))  # Default Top-3 untuk MCP tool; hingga 10 untuk pencarian GUI
     efektif_eksternal = get_settings().cross_project_search if cari_eksternal is None else bool(cari_eksternal)
+    et_filter = str(entry_type or "").strip().upper()
+    if et_filter not in ("SOLUTION", "DECISION"):
+        et_filter = ""
     token_mentah = ekstrak_token_kata_kunci(kata_kunci)
     ada_spesifik = any(t.lstrip("#") not in GENERIC_NOISE_TOKENS for t in token_mentah)
     unit_spesifik = _unit_pencocokan_spesifik(saring_token_spesifik(token_mentah)) if ada_spesifik else []
@@ -860,21 +869,32 @@ def cari_solusi_fts_conn(
                 d
                 for r in rows
                 if _hasil_memenuhi_relevansi(d := _baris_ke_dict(r, "FTS5_BM25"), unit_spesifik)
+                and (not et_filter or str(d.get("entry_type") or "SOLUTION").upper() == et_filter)
             ]
         except sqlite3.Error as exc:
             logger.warning("Query FTS5 gagal (%s) -> fallback LIKE. query=%s", exc, query)
             hasil_leksikal = []
     if not hasil_leksikal:
         kandidat_like = cari_fallback_like(conn, kode, kata_kunci, limit=10)
-        hasil_leksikal = [d for d in kandidat_like if _hasil_memenuhi_relevansi(d, unit_spesifik)]
+        hasil_leksikal = [
+            d
+            for d in kandidat_like
+            if _hasil_memenuhi_relevansi(d, unit_spesifik)
+            and (not et_filter or str(d.get("entry_type") or "SOLUTION").upper() == et_filter)
+        ]
 
     # 2. Jalur Semantik (sqlite-vec)
     hasil_vektor: list[dict[str, Any]] = []
     if not (ada_spesifik and not unit_spesifik):
         kandidat_vec = cari_vektor_solusi_conn(conn, kode, kata_kunci, limit=10)
         hasil_vektor = [
-            v for v in kandidat_vec if _hasil_memenuhi_relevansi(v, unit_spesifik)
+            v
+            for v in kandidat_vec
+            if _vektor_memenuhi_relevansi(v, unit_spesifik, kata_kunci)
+            and (not et_filter or str(v.get("entry_type") or "SOLUTION").upper() == et_filter)
         ]
+        for v in hasil_vektor:
+            v.pop("_vec_backend", None)
 
     # 3. Fusion & Ranking
     jalur_list = []
@@ -889,11 +909,11 @@ def cari_solusi_fts_conn(
         hasil = []
 
     # 4. Fallback Hot-Buffer (antrean_mentah yang belum dirangkum) pada proyek aktif
-    if not hasil and unit_spesifik and include_hot_buffer:
+    if not hasil and unit_spesifik and include_hot_buffer and et_filter != "DECISION":
         hasil = cari_hot_buffer_antrean(conn, kode, kata_kunci, unit_spesifik, limit=limit)
 
-    # 5. Fallback Lintas Proyek (opt-in; nonaktif default demi isolasi antar proyek)
-    if not hasil and efektif_eksternal:
+    # 5. Fallback Lintas Proyek (opt-in; nonaktif default demi isolasi antar proyek; khusus SOLUTION)
+    if not hasil and efektif_eksternal and et_filter != "DECISION":
         hasil = cari_lintas_proyek(conn, kode, kata_kunci, limit=limit)
 
     # 6. Cek relasi kausal / supersesi
@@ -927,9 +947,15 @@ def cari_solusi_fts(
     limit: int = 3,
     db_path: str | None = None,
     cari_eksternal: bool | None = None,
+    entry_type: str | None = None,
 ) -> list[dict[str, Any]]:
     """Mencari Top-N solusi/keputusan relevan (Hybrid BM25 + Vector) pada ``laci_arsip``."""
     with koneksi(db_path) as conn:
         return cari_solusi_fts_conn(
-            conn, kode_proyek, kata_kunci, limit, cari_eksternal=cari_eksternal
+            conn,
+            kode_proyek,
+            kata_kunci,
+            limit,
+            cari_eksternal=cari_eksternal,
+            entry_type=entry_type,
         )

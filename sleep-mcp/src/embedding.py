@@ -12,7 +12,8 @@ from __future__ import annotations
 import hashlib
 import re
 import struct
-from typing import Any, Iterable, Sequence
+import threading
+from typing import Any, Sequence
 
 from .config import setup_logging
 
@@ -23,6 +24,7 @@ NAMA_MODEL_DEFAULT: str = "BAAI/bge-small-en-v1.5"
 
 _model_cache: Any = None
 _model_failed: bool = False
+_model_lock = threading.Lock()
 
 
 _SINONIM_EMBEDDING: dict[str, str] = {
@@ -56,25 +58,30 @@ def _bersihkan_teks_embedding(teks: str) -> str:
 
 
 def _get_fastembed_model() -> Any:
-    """Lazy loader untuk model fastembed."""
+    """Lazy loader thread-safe untuk model fastembed."""
     global _model_cache, _model_failed
     if _model_cache is not None:
         return _model_cache
     if _model_failed:
         return None
 
-    try:
-        from fastembed import TextEmbedding
+    with _model_lock:
+        if _model_cache is not None:
+            return _model_cache
+        if _model_failed:
+            return None
+        try:
+            from fastembed import TextEmbedding
 
-        _model_cache = TextEmbedding(model_name=NAMA_MODEL_DEFAULT)
-        logger.info("FastEmbed loaded model '%s' (dimensi=%d)", NAMA_MODEL_DEFAULT, DIMENSI_VEKTOR)
-        return _model_cache
-    except Exception as exc:
-        _model_failed = True
-        logger.warning(
-            "FastEmbed gagal diinisialisasi (%s). Mengaktifkan fallback feature hashing.", exc
-        )
-        return None
+            _model_cache = TextEmbedding(model_name=NAMA_MODEL_DEFAULT)
+            logger.info("FastEmbed loaded model '%s' (dimensi=%d)", NAMA_MODEL_DEFAULT, DIMENSI_VEKTOR)
+            return _model_cache
+        except Exception as exc:
+            _model_failed = True
+            logger.warning(
+                "FastEmbed gagal diinisialisasi (%s). Mengaktifkan fallback feature hashing.", exc
+            )
+            return None
 
 
 def _fallback_hash_embedding(teks: str, dim: int = DIMENSI_VEKTOR) -> list[float]:
@@ -111,26 +118,32 @@ def get_active_embedding_backend() -> str:
     return "hash:v1"
 
 
-def generate_embedding(teks: str) -> list[float]:
-    """Menghasilkan vektor float embedding 384 dimensi untuk sebuah string."""
+def generate_embedding_with_backend(teks: str) -> tuple[list[float], str]:
+    """Menghasilkan `(vektor_384d, backend_aktual)` agar label backend tidak pernah salah bila FastEmbed error."""
     clean = _bersihkan_teks_embedding(teks)
     if not clean:
-        return [0.0] * DIMENSI_VEKTOR
+        return [0.0] * DIMENSI_VEKTOR, get_active_embedding_backend()
 
     model = _get_fastembed_model()
     if model is not None:
         try:
             generator = model.embed([clean])
             vec = next(iter(generator))
-            return [float(x) for x in vec]
+            return [float(x) for x in vec], f"fastembed:{NAMA_MODEL_DEFAULT}"
         except Exception as exc:
             logger.warning("Gagal embed via fastembed (%s), fallback ke hash embedding.", exc)
 
-    return _fallback_hash_embedding(clean)
+    return _fallback_hash_embedding(clean), "hash:v1"
 
 
-def batch_embed(daftar_teks: Sequence[str]) -> list[list[float]]:
-    """Menghasilkan list vektor untuk sekumpulan string secara efisien."""
+def generate_embedding(teks: str) -> list[float]:
+    """Menghasilkan vektor float embedding 384 dimensi untuk sebuah string."""
+    vec, _ = generate_embedding_with_backend(teks)
+    return vec
+
+
+def batch_embed_with_backend(daftar_teks: Sequence[str]) -> list[tuple[list[float], str]]:
+    """Menghasilkan list `(vektor, backend_aktual)` secara efisien tanpa salah label backend."""
     if not daftar_teks:
         return []
 
@@ -139,11 +152,17 @@ def batch_embed(daftar_teks: Sequence[str]) -> list[list[float]]:
     if model is not None:
         try:
             hasil = list(model.embed(bersih))
-            return [[float(x) for x in v] for v in hasil]
+            b_label = f"fastembed:{NAMA_MODEL_DEFAULT}"
+            return [([float(x) for x in v], b_label) for v in hasil]
         except Exception as exc:
             logger.warning("Gagal batch embed via fastembed (%s), fallback per item.", exc)
 
-    return [generate_embedding(t) for t in bersih]
+    return [generate_embedding_with_backend(t) for t in bersih]
+
+
+def batch_embed(daftar_teks: Sequence[str]) -> list[list[float]]:
+    """Menghasilkan list vektor untuk sekumpulan string secara efisien."""
+    return [v for v, _ in batch_embed_with_backend(daftar_teks)]
 
 
 def vector_ke_bytes(vec: Sequence[float]) -> bytes:
@@ -176,8 +195,12 @@ def simpan_vektor_solusi(
             return False
 
         teks_gabungan = f"{tag_masalah} {solusi_paten}"
-        vec = list(precomputed_vec) if precomputed_vec is not None else generate_embedding(teks_gabungan)
-        aktif_backend = backend or get_active_embedding_backend()
+        if precomputed_vec is not None:
+            vec = list(precomputed_vec)
+            aktif_backend = backend or get_active_embedding_backend()
+        else:
+            vec, actual_backend = generate_embedding_with_backend(teks_gabungan)
+            aktif_backend = backend or actual_backend
         raw_bytes = vector_ke_bytes(vec)
 
         # INSERT OR REPLACE pada virtual table vec0
@@ -256,33 +279,32 @@ def sinkron_vektor_laci_arsip(conn: Any, limit: int = 200, kode_proyek: str | No
             return 0
 
         teks_list = [f"{r['tag_masalah']} {r['solusi_paten']}" for r in rows]
-        vecs = batch_embed(teks_list)
-        aktif_backend = get_active_embedding_backend()
+        vec_pairs = batch_embed_with_backend(teks_list)
 
         from .db import transaksi
 
         terproses = 0
         if getattr(conn, "in_transaction", False):
-            for r, vec in zip(rows, vecs):
+            for r, (vec, vec_backend) in zip(rows, vec_pairs):
                 if simpan_vektor_solusi(
                     conn,
                     int(r["id"]),
                     r["tag_masalah"],
                     r["solusi_paten"],
                     precomputed_vec=vec,
-                    backend=aktif_backend,
+                    backend=vec_backend,
                 ):
                     terproses += 1
         else:
             with transaksi(conn):
-                for r, vec in zip(rows, vecs):
+                for r, (vec, vec_backend) in zip(rows, vec_pairs):
                     if simpan_vektor_solusi(
                         conn,
                         int(r["id"]),
                         r["tag_masalah"],
                         r["solusi_paten"],
                         precomputed_vec=vec,
-                        backend=aktif_backend,
+                        backend=vec_backend,
                     ):
                         terproses += 1
         return terproses

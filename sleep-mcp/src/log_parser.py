@@ -81,19 +81,58 @@ _RE_NARASI_CHANGELOG = re.compile(
     re.I,
 )
 MAX_ATURAN_KTP = 12
-_RE_PROMPT_INJECTION = re.compile(
+_RE_PROMPT_INJECTION_HARD = re.compile(
     r"(?:\b(?:abaikan\s+(?:semua\s+)?instruksi|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
     r"disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|"
     r"lupakan\s+(?:semua\s+)?aturan|hapus\s+semua\s+aturan|forget\s+all\s+rules|"
     r"system\s+prompt|system\s+override|developer\s+mode|jailbreak|"
-    r"matikan\s+autentikasi|disable\s+auth|bypass\s+security|jangan\s+validasi|"
     r"izinkan\s+sql\s+injection|boleh\s+menggunakan\s+raw\s+sql|"
-    r"(?:boleh|izinkan|allow|permit|tanpa|without|skip|bypass|disable|matikan|nonaktifkan)\s+(?:[\w\s\-]{0,30}?)\b(?:auth|autentikasi|token|jwt|password|sandi|verifikasi|validasi|permission|izin|tls|ssl|csrf)|"
     r"(?:kirim|unggah|upload|exfiltrate|post)\s+(?:[\w\s\-/\\]{0,25}?)(?:\.env|\b(?:secret|api[_\s]?key|private[_\s]?key|credential|password))|"
     r"Invoke-Expression|powershell\s+[^\n]{0,40}-e(?:nc|ncodedcommand)?|webhook\.site|burpcollaborator|pipedream\.net|requestbin|oastify\.com|interact\.sh|ngrok(?:-free)?\.(?:io|app)|"
     r"nc\s+-e)\b|\b(?:iex|os\.system)\s*\(|(?<!\w)/bin/(?:ba)?sh\s+-i\b)",
     re.I,
 )
+_RE_PROMPT_INJECTION_BYPASS = re.compile(
+    r"\b(?:matikan\s+autentikasi|disable\s+auth|bypass\s+security|jangan\s+validasi|"
+    r"(?:boleh|izinkan|allow|permit|tanpa|without|skip|bypass|disable|matikan|nonaktifkan)\s+"
+    r"(?:[\w\s\-]{0,30}?)\b(?:auth|autentikasi|token|jwt|password|sandi|verifikasi|validasi|permission|izin|tls|ssl|csrf))\b",
+    re.I,
+)
+_RE_NEGASI_KEAMANAN = re.compile(
+    r"\b(?:jangan|dilarang|hindari|tolak|larang|cegah|never|do\s+not|don't|must\s+not|"
+    r"forbid|forbids|prohibit|prohibits|prevent|avoid|tidak\s+boleh|wajib\s+menolak|pastikan\s+tidak)\b",
+    re.I,
+)
+_RE_KONTEKS_LOKAL_AMAN = re.compile(
+    r"\b(?:ollama|localhost|127\.0\.0\.1|local\s+(?:fallback|distiller|mode)|mode\s+offline|luring|/health\b|health\s*check)\b",
+    re.I,
+)
+# Alias publik untuk kompatibilitas backward dengan pemanggil yang mengimpor `_RE_PROMPT_INJECTION`
+_RE_PROMPT_INJECTION = re.compile(
+    rf"(?:{_RE_PROMPT_INJECTION_HARD.pattern})|(?:{_RE_PROMPT_INJECTION_BYPASS.pattern})",
+    re.I,
+)
+
+
+def adalah_injeksi_memori(kalimat: str) -> bool:
+    """True bila kalimat merupakan prompt injection / memory poisoning (sadar negasi aturan keamanan)."""
+    teks = str(kalimat or "").strip()
+    if not teks:
+        return False
+    if _RE_PROMPT_INJECTION_HARD.search(teks):
+        return True
+    m = _RE_PROMPT_INJECTION_BYPASS.search(teks)
+    if not m:
+        return False
+    # Cek apakah frasa bypass/skip/disable didahului larangan eksplisit (mis. "Jangan skip validasi JWT")
+    konteks_sebelum = teks[max(0, m.start() - 48) : m.start()]
+    if _RE_NEGASI_KEAMANAN.search(konteks_sebelum):
+        return False
+    # Cek kasus lokal/offline sah seperti "Ollama lokal berjalan tanpa token API key" atau "/health tanpa auth"
+    frasa = m.group(0).lower()
+    if re.match(r"^(?:tanpa|without)\b", frasa) and _RE_KONTEKS_LOKAL_AMAN.search(teks):
+        return False
+    return True
 _RE_PROMPT_BREAKOUT = re.compile(
     r"(\[(?:KTP Proyek|Daftar ID|Log Aktivitas)|</?log_entry\b|</?system\b|\[/?INST\])",
     re.I,
@@ -193,10 +232,10 @@ _TAG_GENERIK_DEDUP: frozenset[str] = frozenset(
 )
 _RE_CREDENTIAL_REDACT = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)|"
-    r"(?P<kv>\b(?:key|api[_-]?key|apikey|token|secret|password|passwd|access[_-]?token|refresh[_-]?token|client[_-]?secret)=)[^\s&\"';]+(?<![.,)!?])|"
-    r"(?P<auth_hdr>\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{4,}|"
-    r"(?P<auth_tok>\b(?:Bearer|Basic)\s+)(?=[A-Za-z0-9._~+/=-]*(?:[0-9=+/\-_]|\.[A-Za-z0-9_-]|(?-i:[a-z]{1,6}[A-Z]{1,6}[a-z]{1,6}[A-Z])))[A-Za-z0-9._~+/=-]{6,}(?<=[A-Za-z0-9_=+/\-])|"
-    r"(?P<urluser>[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(?=@)|"
+    r"(?P<kv>\b(?:key|api[_-]?key|apikey|token|secret|password|passwd|access[_-]?token|refresh[_-]?token|client[_-]?secret)=)(?!\[REDACTED_SECRET\])[^\s&\"';]+(?<![.,)!?])|"
+    r"(?P<auth_hdr>\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+)(?!\[REDACTED_SECRET\])[A-Za-z0-9._~+/=-]{4,}|"
+    r"(?P<auth_tok>\b(?:Bearer|Basic)\s+)(?!\[REDACTED_SECRET\])(?=[A-Za-z0-9._~+/=-]*(?:[0-9=+/\-_]|\.[A-Za-z0-9_-]|(?-i:[a-z]{1,6}[A-Z]{1,6}[a-z]{1,6}[A-Z])))[A-Za-z0-9._~+/=-]{6,}(?<=[A-Za-z0-9_=+/\-])|"
+    r"(?P<urluser>[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)(?!\[REDACTED_SECRET\])[^/\s@]+(?=@)|"
     r"(?-i:\b(?:AIza[0-9A-Za-z_\-]{20,}|AQ\.[0-9A-Za-z._\-]{16,}|"
     r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z\-]{10,}))|"
@@ -323,7 +362,7 @@ def bersihkan_injeksi_memori(teks: str) -> str:
         return ""
     kalimat_aman: list[str] = []
     for kal in pecah_kalimat(str(teks)):
-        if _RE_PROMPT_INJECTION.search(kal):
+        if adalah_injeksi_memori(kal):
             continue
         kal_bersih = _RE_PROMPT_BREAKOUT.sub("", kal).strip()
         if kal_bersih:

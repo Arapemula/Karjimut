@@ -122,6 +122,11 @@ ENTRY_TYPE_POLICY: dict[str, dict[str, bool]] = {
 }
 
 
+def kebijakan_entry_type(nilai: Any) -> dict[str, bool]:
+    """Mengembalikan peta kebijakan siklus hidup dari `ENTRY_TYPE_POLICY` (satu sumber kebenaran)."""
+    return ENTRY_TYPE_POLICY[normalisasi_entry_type(nilai)]
+
+
 def normalisasi_entry_type(nilai: Any, default: str = ENTRY_TYPE_SOLUTION) -> str:
     """Menormalisasi `entry_type` ke `'SOLUTION'` atau `'DECISION'`."""
     raw = str(nilai or "").strip().upper()
@@ -637,6 +642,11 @@ def simpan_arsip_deduplikasi(
                 "INSERT OR IGNORE INTO relasi_solusi (source_id, target_id, relasi) VALUES (?, ?, ?)",
                 (source_id, target_id, relasi),
             )
+            if relasi == "SUPERSEDED":
+                conn.execute(
+                    "UPDATE laci_arsip SET is_stale = 1 WHERE id = ? AND kode_proyek = ?",
+                    (target_id, kode_proyek),
+                )
         except sqlite3.Error as exc:
             logger.debug("Catat relasi %s dilewati: %s", relasi, exc)
 
@@ -650,7 +660,8 @@ def simpan_arsip_deduplikasi(
         conn.execute(
             """
             UPDATE laci_arsip
-            SET tag_masalah = ?, solusi_paten = ?, embedding_backend = NULL, waktu_dibuat = CURRENT_TIMESTAMP
+            SET tag_masalah = ?, solusi_paten = ?, embedding_backend = NULL,
+                waktu_dibuat = CURRENT_TIMESTAMP, last_hit = CURRENT_TIMESTAMP
             WHERE id = ?
             """,
             (", ".join(gabungan), solusi_gabungan, row_id),
@@ -687,6 +698,7 @@ def simpan_arsip_deduplikasi(
         if row is not None:
             return _update(row, "id_arsip_target")
 
+    sup_id_explicit = parse_id_solusi_aman(item.get("supersedes_id"))
     set_baru_all = set(tags_baru)
     set_baru = set_baru_all - _TAG_GENERIK_DEDUP
     if not set_baru:
@@ -703,6 +715,10 @@ def simpan_arsip_deduplikasi(
         """,
         (kode_proyek, *type_params),
     ):
+        # Bila caller secara eksplisit menggantikan solusi #sup_id_explicit,
+        # jangan menimpa baris target secara in-place (harus INSERT baru + relasi SUPERSEDED).
+        if sup_id_explicit is not None and int(row["id"]) == sup_id_explicit:
+            continue
         set_lama_all = set(normalisasi_tag(row["tag_masalah"]))
         set_lama = (set_lama_all - _TAG_GENERIK_DEDUP) or set_lama_all
         irisan = len(set_baru & set_lama)
@@ -1186,8 +1202,10 @@ def ekspor_memori_tim(
     conn: sqlite3.Connection,
     kode_proyek: str,
     path_workspace: str | None = None,
+    *,
+    sinkron_legacy: bool | None = None,
 ) -> str | None:
-    """Mengekspor KTP Proyek dan solusi teruji ke ``<workspace>/.sleep-mcp/team_memory.json``."""
+    """Mengekspor KTP Proyek dan solusi teruji ke ``<workspace>/.karjimut/team_memory.json``."""
     kode = normalisasi_kode_proyek(kode_proyek)
     row_ktp = conn.execute(
         "SELECT kode_proyek, ringkasan_inti, versi_ktp, waktu_update FROM ktp_proyek WHERE kode_proyek = ?",
@@ -1281,12 +1299,18 @@ def ekspor_memori_tim(
         konten_json = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         target_dirs: list[Path] = []
         if path_workspace is not None:
-            target_dirs.extend([dir_karjimut, dir_legacy])
-        else:
-            if dir_karjimut.is_dir():
-                target_dirs.append(dir_karjimut)
-            if dir_legacy.is_dir():
+            target_dirs.append(dir_karjimut)
+            if sinkron_legacy is not False or (dir_legacy / "team_memory.json").is_file():
                 target_dirs.append(dir_legacy)
+        else:
+            if (dir_karjimut / "team_memory.json").is_file() or (dir_karjimut.is_dir() and secret):
+                target_dirs.append(dir_karjimut)
+            elif dir_karjimut.is_dir() and not (dir_karjimut / "workspace_index.db").is_file():
+                target_dirs.append(dir_karjimut)
+            if (dir_legacy / "team_memory.json").is_file():
+                target_dirs.append(dir_legacy)
+        if not target_dirs:
+            return None
 
         hasil_path: str | None = None
         ws_res = ws.resolve()
@@ -1411,12 +1435,25 @@ def impor_memori_tim(
             izinkan_aturan_tim = False
 
         kode = normalisasi_kode_proyek(kode_proyek)
-        # Cegah replay HMAC lintas-proyek ketika memakai KARJIMUT_TEAM_SECRET global
+        # Cegah replay HMAC lintas-proyek ketika memakai KARJIMUT_TEAM_SECRET global,
+        # namun tetap izinkan alias proyek (hasil rename di GUI) & sufiks disambiguasi `-<6hex>`.
         try:
             kode_payload = normalisasi_kode_proyek(str(data.get("kode_proyek") or ""))
         except ValueError:
             kode_payload = ""
-        if kode_payload and kode_payload != kode:
+        kode_cocok = (not kode_payload) or (kode_payload == kode)
+        if not kode_cocok:
+            # Cek apakah kode_payload adalah alias yang mengarah ke kode aktif, atau base slug dari `<base>-<6hex>`
+            try:
+                from .db import _ikuti_alias
+
+                if _ikuti_alias(conn, kode_payload) == kode:
+                    kode_cocok = True
+            except Exception:
+                pass
+            if not kode_cocok and re.fullmatch(rf"{re.escape(kode_payload)}-[0-9a-f]{{6}}", kode):
+                kode_cocok = True
+        if not kode_cocok:
             hasil["security_status"] = "REJECTED_PROJECT_MISMATCH"
             hasil["peringatan_keamanan"] = (
                 f"[Keamanan Tim] Impor team_memory.json DITOLAK: kode_proyek payload ('{kode_payload}') tidak cocok dengan proyek aktif ('{kode}')."
@@ -1497,6 +1534,7 @@ def impor_memori_tim(
                 kandidat_arsip.append(
                     {
                         "id_arsip_target": None,
+                        "entry_type": ENTRY_TYPE_SOLUTION,
                         "tag_masalah": tag_str,
                         "solusi_paten": sol_str,
                         "confidence": round(conf_tim, 2),
@@ -1576,7 +1614,7 @@ def impor_memori_tim(
             and not (ada_sig and not secret)
         )
         if boleh_ekspor_ulang:
-            ekspor_memori_tim(conn, kode, path_workspace)
+            ekspor_memori_tim(conn, kode, path_workspace, sinkron_legacy=False)
         return hasil
     except (OSError, json.JSONDecodeError, sqlite3.Error, ValueError) as exc:
         logger.debug("Impor memori tim dilewati: %s", exc)

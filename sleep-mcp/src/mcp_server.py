@@ -1,4 +1,4 @@
-"""Server FastMCP Karjimut: 4 MCP Tools utama (+3 alias ramah pengguna) + MCP Resource pasif.
+"""Server FastMCP Karjimut: 5 MCP Tools utama (+3 alias Python internal) + MCP Resource pasif.
 
 Primitif MCP:
 1. Tool `baca_ktp_proyek(kode_proyek: str) -> str`
@@ -25,6 +25,7 @@ from mcp.server.fastmcp import FastMCP
 from .archive_manager import (
     ENTRY_TYPE_DECISION,
     _path_workspace_diizinkan,
+    kebijakan_entry_type,
     normalisasi_entry_type,
     normalisasi_salience,
     parse_id_solusi_aman,
@@ -41,7 +42,6 @@ from .config import (
 )
 from .consolidator import (
     _RE_PROMPT_BREAKOUT,
-    _RE_PROMPT_INJECTION,
     auto_bootstrap_workspace,
     impor_memori_tim,
     perbarui_log_pembelajaran,
@@ -59,7 +59,12 @@ from .fts_search import cari_solusi_fts_conn
 from .idle_watcher import IdleWatcherDaemon
 from .ktp_hygiene import deteksi_konflik_polaritas, format_ringkas_konflik_polaritas
 from .ktp_manager import urai_ktp
-from .log_parser import bersihkan_injeksi_memori, normalisasi_spasi, sanitasi_pesan_error
+from .log_parser import (
+    adalah_injeksi_memori,
+    bersihkan_injeksi_memori,
+    normalisasi_spasi,
+    sanitasi_pesan_error,
+)
 from .self_healing import audit_drift_memori
 from .tokenizer_utils import hitung_token
 
@@ -294,7 +299,7 @@ def titip_catatan_kerja(
         isi_log = isi_log[:MAX_LOG_CHARS]
     isi_log = sanitasi_pesan_error(isi_log)
     isi_log = _RE_PROMPT_BREAKOUT.sub(r"(\1)", isi_log)
-    baris_aman = [b for b in isi_log.splitlines() if not _RE_PROMPT_INJECTION.search(b)]
+    baris_aman = [b for b in isi_log.splitlines() if not adalah_injeksi_memori(b)]
     isi_log = "\n".join(baris_aman).strip()
     if not isi_log:
         return "[Karjimut] Ringkasan aksi ditolak karena terdeteksi mengandung instruksi manipulatif (prompt injection)."
@@ -353,6 +358,7 @@ def cari_laci_solusi(
     kata_kunci: str,
     path_workspace: str | None = None,
     cari_eksternal: bool | None = None,
+    entry_type: str | None = None,
 ) -> str:
     """Mencari solusi paten & konteks keputusan relevan di Laci Arsip (maks. 3 hasil, opt-in lintas proyek)."""
     settings = get_settings()
@@ -371,7 +377,12 @@ def cari_laci_solusi(
         with transaksi(conn):
             kode = resolve_proyek(conn, kode_proyek, path_workspace)
         hasil = cari_solusi_fts_conn(
-            conn, kode_proyek=kode, kata_kunci=query, limit=3, cari_eksternal=efektif_eksternal
+            conn,
+            kode_proyek=kode,
+            kata_kunci=query,
+            limit=3,
+            cari_eksternal=efektif_eksternal,
+            entry_type=entry_type,
         )
 
         if not hasil:
@@ -426,7 +437,7 @@ def cari_laci_solusi(
                 if int(x.get("id") or 0) > 0
                 and not x.get("lintas_proyek")
                 and not x.get("hot_buffer")
-                and normalisasi_entry_type(x.get("entry_type")) != ENTRY_TYPE_DECISION
+                and kebijakan_entry_type(x.get("entry_type"))["evaluable"]
             ]
             if id_lokal_valid:
                 ids_str = "/".join(id_lokal_valid)
@@ -437,7 +448,10 @@ def cari_laci_solusi(
                 lintas_refs = [
                     f"{x.get('proyek_asal')}:#{x['id']}"
                     for x in hasil
-                    if int(x.get("id") or 0) > 0 and x.get("lintas_proyek") and x.get("proyek_asal")
+                    if int(x.get("id") or 0) > 0
+                    and x.get("lintas_proyek")
+                    and x.get("proyek_asal")
+                    and kebijakan_entry_type(x.get("entry_type"))["evaluable"]
                 ]
                 if lintas_refs:
                     baris_hasil.append(
@@ -514,7 +528,7 @@ def nilai_solusi(
             ).fetchone()
             if row is None:
                 return f"[Karjimut Feedback] Solusi #{solusi_id_int} tidak ditemukan pada proyek '{kode}'."
-            if normalisasi_entry_type(row["entry_type"]) == ENTRY_TYPE_DECISION:
+            if not kebijakan_entry_type(row["entry_type"])["evaluable"]:
                 return (
                     f"[Karjimut Feedback #{solusi_id_int}] Entri ini bertipe DECISION (konteks teknis), "
                     f"bukan solusi bug; confidence dan hit_count tidak diubah."
@@ -546,7 +560,8 @@ def nilai_solusi(
                 hit_baru = hit_lama
                 miss_baru = miss_lama + 1
                 prov_baru = "INFERRED" if (conf_baru < 0.50 or miss_baru > hit_lama) else prov_lama
-                sal_baru = max(1.0, sal_lama)
+                # Turunkan salience perlahan menuju 1.0 agar solusi yang berulang gagal tidak kebal decay selamanya
+                sal_baru = max(1.0, round(sal_lama - 0.10, 2))
                 status_teks = "GAGAL (Confidence diturunkan 📉)"
 
             # Pertahankan penanda [AST_DRIFT] / [AST_MOVED] utuh (tidak terpotong di batas 400 char)
@@ -568,21 +583,38 @@ def nilai_solusi(
 
             is_stale_baru = 1 if conf_baru < 0.35 else 0
 
-            conn.execute(
-                """
-                UPDATE laci_arsip
-                SET confidence = ?,
-                    hit_count = ?,
-                    miss_count = ?,
-                    last_hit = CURRENT_TIMESTAMP,
-                    is_stale = ?,
-                    provenance = ?,
-                    salience = ?,
-                    catatan_evaluasi = COALESCE(NULLIF(?, ''), catatan_evaluasi)
-                WHERE id = ?
-                """,
-                (conf_baru, hit_baru, miss_baru, is_stale_baru, prov_baru, sal_baru, catatan_simpan, solusi_id_int),
-            )
+            # Jangan reset `last_hit` saat berhasil=False agar Ebbinghaus decay solusi gagal tidak tertunda
+            if berhasil:
+                conn.execute(
+                    """
+                    UPDATE laci_arsip
+                    SET confidence = ?,
+                        hit_count = ?,
+                        miss_count = ?,
+                        last_hit = CURRENT_TIMESTAMP,
+                        is_stale = ?,
+                        provenance = ?,
+                        salience = ?,
+                        catatan_evaluasi = COALESCE(NULLIF(?, ''), catatan_evaluasi)
+                    WHERE id = ?
+                    """,
+                    (conf_baru, hit_baru, miss_baru, is_stale_baru, prov_baru, sal_baru, catatan_simpan, solusi_id_int),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE laci_arsip
+                    SET confidence = ?,
+                        hit_count = ?,
+                        miss_count = ?,
+                        is_stale = ?,
+                        provenance = ?,
+                        salience = ?,
+                        catatan_evaluasi = COALESCE(NULLIF(?, ''), catatan_evaluasi)
+                    WHERE id = ?
+                    """,
+                    (conf_baru, hit_baru, miss_baru, is_stale_baru, prov_baru, sal_baru, catatan_simpan, solusi_id_int),
+                )
 
             conn.execute(
                 """
@@ -741,10 +773,11 @@ def _normalisasi_rel_aman(ws_resolved: Path, raw_file: str, sidecar_db: Path, re
 @mcp.tool(
     name="inspeksi_konteks",
     description=(
-        "Context Shield & Self-Healing hemat token (1 meta-tool, tanpa eksekusi shell). "
+        "Context Shield, Self-Healing & Hygiene hemat token (1 meta-tool, tanpa eksekusi shell). "
         "mode='preflight' (peta AST, blast radius & dead-end untuk file `target`; otomatis membuat sidecar indeks AST), "
         "'get' (tarik baris lossless dari `obs_id` hasil CLI `karjimut shield exec -- <cmd>`), "
-        "'dead_end' (`target`: list/add/resolve), 'drift' (audit kesesuaian memori vs kode AST), atau 'stats'."
+        "'dead_end' (`target`: list/add/resolve), 'drift' (audit kesesuaian memori vs kode AST), "
+        "'hygiene' (preview dry-run pembersihan KTP & Laci Arsip tanpa mutasi), atau 'stats'."
     ),
 )
 def inspeksi_konteks(
@@ -754,11 +787,11 @@ def inspeksi_konteks(
     kode_proyek: str | None = None,
     opsi_json: str = "",
 ) -> str:
-    """Meta-tool MCP ramping yang menyatukan Context Shield (read/index) & Self-Healing AST Drift."""
+    """Meta-tool MCP ramping yang menyatukan Context Shield (read/index), Self-Healing AST Drift, & Hygiene preview."""
     settings = get_settings()
     aksi = (mode or "").strip().lower()
-    if aksi not in {"preflight", "get", "dead_end", "drift", "stats"}:
-        return "[Karjimut Shield] Mode tidak valid. Pilih salah satu: preflight, get, dead_end, drift, stats."
+    if aksi not in {"preflight", "get", "dead_end", "drift", "hygiene", "stats"}:
+        return "[Karjimut Shield] Mode tidak valid. Pilih salah satu: preflight, get, dead_end, drift, hygiene, stats."
 
     ws_raw = (path_workspace or "").replace("\x00", "").strip()
     if not ws_raw:
@@ -815,6 +848,29 @@ def inspeksi_konteks(
                 baris.append(f"  - Solusi #{d['id']} [RECOVERED]: conf -> {d['confidence_after']}")
         return "\n".join(baris)
 
+    # Mode `hygiene` (read-only dry-run Elastic Memory Cleanup preview langsung dari MCP)
+    if aksi == "hygiene":
+        from .services import rencanakan_cleanup_proyek
+
+        with koneksi(settings.db_path) as conn:
+            with transaksi(conn):
+                kode = resolve_proyek(conn, kode_input, str(ws.resolve()))
+            plan = rencanakan_cleanup_proyek(conn, kode, path_workspace=str(ws.resolve()))
+        ktp_p = plan["ktp"]
+        baris_h = [
+            f"[Karjimut Hygiene Dry-Run | {kode}]",
+            f"KTP Aturan: {ktp_p['rules_before']} -> {ktp_p['rules_after']} "
+            f"(dilebur={ktp_p['rules_merged']}, changelog={ktp_p['changelog_dropped']}) | "
+            f"Struktur dibuang: {len(ktp_p['struktur_pruned'])} | Konflik: {len(ktp_p['polarity_conflicts'])}",
+            f"Laci Arsip: dipindai={plan['laci_scanned']} | soft-stale={len(plan['laci_to_stale'])} | "
+            f"retype DECISION={len(plan['laci_to_decision'])} | efemeral={len(plan['laci_text_cleaned'])}",
+        ]
+        if plan["has_changes"]:
+            baris_h.append(f"-> Jalankan `karjimut cleanup --project {kode} --apply` (atau tab Cleanup di GUI) untuk menerapkan.")
+        else:
+            baris_h.append("-> Memori proyek sudah bersih dan higienis.")
+        return "\n".join(baris_h)
+
     shield = _muat_context_shield()
     if shield is None:
         return (
@@ -860,6 +916,12 @@ def inspeksi_konteks(
 
         sidecar_db = shield["get_sidecar_db_path"](ws_resolved)
         if aksi == "stats":
+            if not sidecar_db.is_file():
+                return (
+                    "[Context Shield Stats]\n"
+                    "Belum ada indeks AST sidecar (.karjimut/workspace_index.db) pada workspace ini. "
+                    "Jalankan `inspeksi_konteks(mode='preflight', ...)` atau `karjimut shield index` terlebih dahulu."
+                )
             with shield["sidecar_conn"](sidecar_db) as sconn:
                 st = shield["get_stats"](sconn)
             return (
@@ -875,6 +937,8 @@ def inspeksi_konteks(
         # aksi == "dead_end"
         sub = (target or "list").strip().lower()
         if sub == "list":
+            if not sidecar_db.is_file():
+                return "[Dead-End] Kosong."
             rel_filter = (
                 _normalisasi_rel_aman(ws_resolved, str(opsi["file"]), sidecar_db, shield["resolve_target_rel_path"])
                 if opsi.get("file") is not None and str(opsi.get("file")).strip()

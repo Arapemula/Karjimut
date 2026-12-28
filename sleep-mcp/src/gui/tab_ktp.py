@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import customtkinter as ctk
 
 from ..consolidator import ekspor_memori_tim, rollback_ktp
 from ..db import koneksi, transaksi
+from ..self_healing import audit_drift_memori
 from ..services import simpan_ktp_manual
 from ..tokenizer_utils import hitung_token
 from .i18n import t
@@ -112,6 +114,25 @@ class KtpTabMixin:
         )
         self.lbl_ktp_desc.pack(anchor="w", fill="x", padx=18, pady=(0, 6))
 
+        # Banner Peringatan Konflik Polaritas Aturan (tersembunyi saat tidak ada konflik)
+        self.frame_ktp_conflicts = ctk.CTkFrame(
+            left_card,
+            fg_color=PILL_WARN_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color="#F59E0B",
+        )
+        self.lbl_ktp_conflicts = ctk.CTkLabel(
+            self.frame_ktp_conflicts,
+            text="",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=PILL_WARN_FG,
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        )
+        self.lbl_ktp_conflicts.pack(anchor="w", fill="x", padx=12, pady=6)
+
         self.txt_ktp = ctk.CTkTextbox(
             left_card,
             height=210,
@@ -153,7 +174,37 @@ class KtpTabMixin:
             height=36,
             command=self._rollback_ktp_klik,
         )
-        self.btn_rollback_ktp.pack(side="left")
+        self.btn_rollback_ktp.pack(side="left", padx=(0, 8))
+
+        self.btn_cek_hygiene = ctk.CTkButton(
+            btn_row,
+            text=t("btn_cek_hygiene"),
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=BG_MINT_SOFT,
+            hover_color="#CBE8D4",
+            text_color=BRAND_DARK,
+            border_width=1,
+            border_color=BORDER_MINT,
+            corner_radius=10,
+            height=36,
+            command=self.buka_dialog_cleanup,
+        )
+        self.btn_cek_hygiene.pack(side="left", padx=(0, 8))
+
+        self.btn_audit_drift = ctk.CTkButton(
+            btn_row,
+            text=t("btn_audit_drift"),
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=BG_SUBTLE,
+            hover_color="#E2ECE8",
+            text_color=TEXT_SECONDARY,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=10,
+            height=36,
+            command=self._audit_drift_klik,
+        )
+        self.btn_audit_drift.pack(side="left")
 
         self.lbl_ktp_notif = ctk.CTkLabel(
             btn_row,
@@ -231,22 +282,25 @@ class KtpTabMixin:
         )
         self.lbl_guide_title.pack(anchor="w", padx=14, pady=(8, 2))
 
+        self._mandat_labels: list[tuple[ctk.CTkLabel, ctk.CTkLabel]] = []
         for judul_m, ket_m in (
             (t("mandat_1_name"), t("mandat_1_desc")),
             (t("mandat_2_name"), t("mandat_2_desc")),
             (t("mandat_3_name"), t("mandat_3_desc")),
             (t("mandat_4_name"), t("mandat_4_desc")),
+            (t("mandat_5_name"), t("mandat_5_desc")),
         ):
             m_row = ctk.CTkFrame(guide_card, fg_color=BG_SUBTLE, corner_radius=8)
             m_row.pack(fill="x", padx=10, pady=1)
-            ctk.CTkLabel(
+            lbl_n = ctk.CTkLabel(
                 m_row,
                 text=judul_m,
                 font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
                 text_color=BRAND_TEAL,
                 anchor="w",
-            ).pack(anchor="w", padx=8, pady=(2, 0))
-            ctk.CTkLabel(
+            )
+            lbl_n.pack(anchor="w", padx=8, pady=(2, 0))
+            lbl_d = ctk.CTkLabel(
                 m_row,
                 text=ket_m,
                 font=ctk.CTkFont(size=10),
@@ -254,10 +308,47 @@ class KtpTabMixin:
                 anchor="w",
                 wraplength=280,
                 justify="left",
-            ).pack(anchor="w", fill="x", padx=8, pady=(0, 2))
+            )
+            lbl_d.pack(anchor="w", fill="x", padx=8, pady=(0, 2))
+            self._mandat_labels.append((lbl_n, lbl_d))
 
-    def _render_tab_ktp(self, ktp_row: Any, force_editor: bool = False) -> None:
+    def _render_tab_ktp(
+        self,
+        ktp_row: Any,
+        force_editor: bool = False,
+        *,
+        ktp_conflicts: list[dict[str, Any]] | None = None,
+        audit_drift: dict[str, Any] | None = None,
+    ) -> None:
         self.lbl_ktp_judul.configure(text=f"🪪 {t('tab1_title', proyek=self.kode_proyek_aktif)}")
+        konflik = list(ktp_conflicts or [])
+        drift_info = audit_drift or {}
+        drift_ringkas = str(drift_info.get("ktp_drift_ringkas") or "").strip()
+        sol_drift_cnt = int(drift_info.get("jumlah_solusi_drift") or 0)
+        banner_parts: list[str] = []
+        if konflik:
+            items_txt: list[str] = []
+            for c in konflik[:2]:
+                if isinstance(c, dict):
+                    ra = str(c.get("rule_a") or "")[:45]
+                    rb = str(c.get("rule_b") or "")[:45]
+                    items_txt.append(f"#{c.get('index_a', '?')} '{ra}' vs #{c.get('index_b', '?')} '{rb}'")
+                elif isinstance(c, (tuple, list)) and len(c) >= 2:
+                    items_txt.append(f"'{str(c[0])[:45]}' vs '{str(c[1])[:45]}'")
+            banner_parts.append(f"⚠️ Konflik aturan ({len(konflik)}): {'; '.join(items_txt)}")
+        if drift_ringkas and "Indikasi konflik polaritas" not in drift_ringkas:
+            banner_parts.append(f"🔍 AST Drift: {drift_ringkas[:160]}")
+        elif sol_drift_cnt > 0:
+            banner_parts.append(f"🔍 Self-Healing: {sol_drift_cnt} solusi terindikasi AST drift (cek Bank Solusi).")
+
+        if banner_parts:
+            self.lbl_ktp_conflicts.configure(text="  |  ".join(banner_parts))
+            if self.frame_ktp_conflicts.winfo_manager() != "pack":
+                self.frame_ktp_conflicts.pack(fill="x", padx=16, pady=(0, 8), before=self.txt_ktp)
+        else:
+            if self.frame_ktp_conflicts.winfo_manager() == "pack":
+                self.frame_ktp_conflicts.pack_forget()
+
         if ktp_row is None:
             self.lbl_ktp_meta.configure(
                 text="Belum ada Core Proyek terdaftar untuk proyek ini. Ketik di bawah atau jalankan Sleep Cycle."
@@ -373,3 +464,45 @@ class KtpTabMixin:
     def _tampilkan_notif_ktp(self, pesan: str, warna: str) -> None:
         self.lbl_ktp_notif.configure(text=pesan, text_color=warna)
         self.after(4500, lambda: self.lbl_ktp_notif.configure(text=""))
+
+    def _audit_drift_klik(self) -> None:
+        """Menjalankan Self-Healing AST Drift audit di background thread untuk proyek aktif."""
+        kode = self.kode_proyek_aktif
+        db_path = self.settings.db_path
+        ws_path = getattr(self, "_workspace_aktif", "") or None
+        self.btn_audit_drift.configure(state="disabled", text="⏳ Audit...")
+
+        def _worker() -> None:
+            pesan = ""
+            warna = PILL_SUCCESS_FG
+            try:
+                with koneksi(db_path) as conn:
+                    res = audit_drift_memori(conn, kode, ws_path)
+                if res.get("status") == "COMPLETED":
+                    sd = int(res.get("solusi_drift", 0))
+                    kd = int(res.get("ktp_drift", 0))
+                    pesan = (
+                        f"🔍 AST Drift ({res.get('files_scanned', 0)} file): {sd} solusi drift, {kd} KTP drift."
+                    )
+                    warna = PILL_WARN_FG if (sd > 0 or kd > 0) else PILL_SUCCESS_FG
+                else:
+                    pesan = f"ℹ️ Audit AST dilewati: {res.get('reason', 'workspace belum terpetakan')}."
+                    warna = PILL_INFO_FG
+            except Exception as exc:
+                pesan = f"❌ Audit AST gagal: {exc}"
+                warna = PILL_DANGER_FG
+
+            def _done() -> None:
+                if getattr(self, "_closing", False):
+                    return
+                self.btn_audit_drift.configure(state="normal", text=t("btn_audit_drift"))
+                self._tampilkan_notif_ktp(pesan, warna)
+                self.refresh_semua_data(force_editor=False)
+
+            if not getattr(self, "_closing", False):
+                try:
+                    self.after(0, _done)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="Karjimut-AuditDrift").start()
